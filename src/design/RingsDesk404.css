@@ -1,0 +1,21 @@
+/* Self-hosted (the export linked Google Fonts; Rings serves no third-party assets). */
+@font-face{font-family:'Archivo';font-style:normal;font-weight:100 900;font-stretch:62% 125%;font-display:swap;src:url(/fonts/archivo-var-latin.woff2) format('woff2')}
+@font-face{font-family:'IBM Plex Mono';font-style:normal;font-weight:400;font-display:swap;src:url(/fonts/plex-mono-400-latin.woff2) format('woff2')}
+@font-face{font-family:'IBM Plex Mono';font-style:normal;font-weight:500;font-display:swap;src:url(/fonts/plex-mono-500-latin.woff2) format('woff2')}
+/* helmet */
+
+:root{--black:#0E0E0E;--sheet:#161616;--inset:#1D1D1D;--rule:#2A2A2A;--bone:#F3F1EC;--grey:#A6A29B;--grey-3:#6E6B66;--ember:#E84125;--ember-hover:#FF5A3C;--ember-tint:rgba(232,65,37,.12);--open:#E3B341;--open-tint:rgba(227,179,65,.12);--up:#4FD69C;--up-tint:rgba(79,214,156,.12);--down:#FF7A6B;--danger:#FF7A6B;--ease-in:cubic-bezier(0.16,1,0.3,1);--ease-press:cubic-bezier(0.7,0,0.2,1);--ease-state:cubic-bezier(0.4,0,0.2,1)}
+html,body{margin:0;background:var(--black);color:var(--bone)}
+body{font-family:Archivo,sans-serif;font-size:16px;-webkit-font-smoothing:antialiased;overflow-x:hidden}
+*{box-sizing:border-box}
+a{color:var(--bone);text-decoration:none}
+a:hover{color:var(--ember-hover)}
+button,input,select{font:inherit}
+:focus-visible{outline:2px solid var(--ember);outline-offset:2px}
+::selection{background:var(--ember);color:var(--black)}
+@media (prefers-reduced-motion: reduce){*{transition:none!important;animation:none!important}}
+
+/* hover / active / focus styles from style-hover, style-active, style-focus */
+.dc-ringsdesk404-1:hover{background:var(--ember-hover) !important;color:var(--black) !important}
+.dc-ringsdesk404-1:active{transform:scale(0.98) !important}
+.dc-ringsdesk404-2:hover{border-color:var(--bone) !important;color:var(--bone) !important}

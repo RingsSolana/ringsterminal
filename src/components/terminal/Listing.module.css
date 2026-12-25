@@ -1,0 +1,7 @@
+.box{position:relative;overflow:hidden auto}
+/* rows run on under the scrollbar so the figures stay lined up with the column titles */
+.box>li{margin-right:calc(-1*var(--bar,0px))}
+.box::-webkit-scrollbar{width:8px}
+.box::-webkit-scrollbar-thumb{background:#2A2A2A;border-radius:4px}
+.box::-webkit-scrollbar-track{background:transparent}
+@supports not selector(::-webkit-scrollbar){.box{scrollbar-width:thin;scrollbar-color:#2A2A2A transparent}}

@@ -1,0 +1,21 @@
+/* Self-hosted (the export linked Google Fonts; Rings serves no third-party assets). */
+@font-face{font-family:'Archivo';font-style:normal;font-weight:100 900;font-stretch:62% 125%;font-display:swap;src:url(/fonts/archivo-var-latin.woff2) format('woff2')}
+@font-face{font-family:'IBM Plex Mono';font-style:normal;font-weight:400;font-display:swap;src:url(/fonts/plex-mono-400-latin.woff2) format('woff2')}
+@font-face{font-family:'IBM Plex Mono';font-style:normal;font-weight:500;font-display:swap;src:url(/fonts/plex-mono-500-latin.woff2) format('woff2')}
+/* helmet */
+
+:root{--black:#0E0E0E;--sheet:#161616;--inset:#1D1D1D;--rule:#2A2A2A;--bone:#F3F1EC;--grey:#A6A29B;--grey-3:#6E6B66;--ember:#E84125;--ember-hover:#FF5A3C;--ember-tint:rgba(232,65,37,.12);--open:#E3B341;--open-tint:rgba(227,179,65,.12);--up:#4FD69C;--down:#FF7A6B;--danger:#FF7A6B;--ease-in:cubic-bezier(0.16,1,0.3,1);--ease-press:cubic-bezier(0.7,0,0.2,1);--ease-state:cubic-bezier(0.4,0,0.2,1)}
+
+/* hover / active / focus styles from style-hover, style-active, style-focus */
+.dc-ringsdeskwallet-1:hover{background:var(--ember-hover) !important}
+.dc-ringsdeskwallet-1:active{transform:scale(0.97) !important}
+.dc-ringsdeskwallet-2:hover{background:var(--ember-tint) !important}
+.dc-ringsdeskwallet-2:active{transform:scale(0.97) !important}
+.dc-ringsdeskwallet-3:hover{border-color:var(--grey) !important}
+.dc-ringsdeskwallet-4:hover{color:var(--bone) !important}
+.dc-ringsdeskwallet-5:hover{background:#262626 !important}
+.dc-ringsdeskwallet-6:hover{border-color:var(--grey) !important}
+.dc-ringsdeskwallet-7:hover{background:var(--ember-hover) !important}
+.dc-ringsdeskwallet-7:active{transform:scale(0.98) !important}
+.dc-ringsdeskwallet-8:hover{background:#262626 !important;color:var(--bone) !important}
+.dc-ringsdeskwallet-9:hover{border-color:var(--bone) !important}

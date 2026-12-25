@@ -1,0 +1,30 @@
+/* Rings colour tokens and the plain base styles. the ported design pages bring their own look on top */
+:root {
+  --paper: #0e0e0e;
+  --sheet: #161616;
+  --inset: #1d1d1d;
+  --rule: #2a2a2a;
+  --ink: #f3f1ec;
+  --ink-2: #a6a29b;
+  --intaglio: #e84125;
+  --up: #4fd69c;
+  --down: #ff7a6b;
+  --danger: #ff6b6b;
+  --ease-in: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-state: cubic-bezier(0.4, 0, 0.2, 1);
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--paper); color: var(--ink); }
+body { font-family: var(--font-text), system-ui, sans-serif; font-size: 16px; line-height: 1.5; -webkit-font-smoothing: antialiased; }
+a { color: inherit; }
+
+/* form fields, for whatever the design pages leave unstyled */
+input:focus-visible, select:focus-visible, textarea:focus-visible { outline: 2px solid var(--intaglio); outline-offset: 2px; }
+input, select, textarea { font: inherit; font-size: 15px; height: 44px; padding: 0 12px; border: 1px solid var(--rule); border-radius: 2px; background: var(--inset); color: var(--ink); width: 100%; }
+textarea { height: auto; padding: 10px 12px; }
+label { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--ink-2); margin: 16px 0 6px; }
+
+/* phones: the X link only in the footer, so the header's wallet button stays on screen */
+@media (max-width: 639px) {
+  header a[aria-label="Rings on X"] { display: none !important; }
+}

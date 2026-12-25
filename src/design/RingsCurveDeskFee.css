@@ -1,0 +1,30 @@
+/* Self-hosted (the export linked Google Fonts; Rings serves no third-party assets). */
+@font-face{font-family:'Archivo';font-style:normal;font-weight:100 900;font-stretch:62% 125%;font-display:swap;src:url(/fonts/archivo-var-latin.woff2) format('woff2')}
+@font-face{font-family:'IBM Plex Mono';font-style:normal;font-weight:400;font-display:swap;src:url(/fonts/plex-mono-400-latin.woff2) format('woff2')}
+@font-face{font-family:'IBM Plex Mono';font-style:normal;font-weight:500;font-display:swap;src:url(/fonts/plex-mono-500-latin.woff2) format('woff2')}
+/* helmet */
+
+:root{--black:#0E0E0E;--sheet:#161616;--inset:#1D1D1D;--rule:#2A2A2A;--bone:#F3F1EC;--grey:#A6A29B;--grey-3:#6E6B66;--ember:#E84125;--ember-hover:#FF5A3C;--ember-tint:rgba(232,65,37,.12);--open:#E3B341;--open-tint:rgba(227,179,65,.12);--up:#4FD69C;--up-tint:rgba(79,214,156,.12);--down:#FF7A6B;--down-tint:rgba(255,122,107,.12);--ease-in:cubic-bezier(0.16,1,0.3,1);--ease-press:cubic-bezier(0.7,0,0.2,1);--ease-state:cubic-bezier(0.4,0,0.2,1)}
+/* Everything this file draws carries a class that starts with "df-", and this one rule clears it, so nothing here leans on or leaks into another stylesheet. */
+[class^="df-"]{box-sizing:border-box;margin:0;padding:0;border:0 solid var(--rule);border-radius:0;background:none;box-shadow:none;font:inherit;letter-spacing:inherit;text-transform:none;text-align:inherit;text-decoration:none;list-style:none;color:inherit;min-width:0;-webkit-appearance:none;appearance:none}
+a[class^="df-"],button[class^="df-"],select[class^="df-"]{cursor:pointer}
+button[class^="df-"]:disabled{cursor:not-allowed}
+[class^="df-"]:focus-visible{outline:2px solid var(--ember);outline-offset:2px}
+input[class^="df-"]::placeholder{color:#8B8780;opacity:1}
+input[class^="df-"]::-webkit-search-cancel-button{-webkit-appearance:none}
+.df-m{font-family:'IBM Plex Mono',monospace;font-variant-numeric:tabular-nums}
+.df-ell{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.df-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.df-spin{flex:none;display:block;width:12px;height:12px;border-radius:50%;border:1.5px solid var(--grey-3);border-top-color:var(--bone);animation:df-turn 800ms linear infinite}
+@keyframes df-turn{to{transform:rotate(360deg)}}
+@keyframes df-breathe{50%{opacity:.5}}
+/* A coin without rewards draws nothing: its empty holder goes too, so it leaves no gap in the row's line. */
+[data-sc-name="Rings Curve Desk Fee"]:not(:has(*)){display:none}
+.df-chip{position:relative;z-index:2;flex:none;width:max-content;height:16px;display:flex;align-items:center;gap:4px;padding:0 5px 0 4px;border-radius:2px;color:var(--bone);font-size:10px;line-height:1;white-space:nowrap;cursor:pointer}
+.df-chip[data-to="holders"]{background:var(--up-tint)}.df-chip[data-to="creator"]{background:var(--rule)}.df-chip>svg[data-mark]{width:12px;height:12px}
+.df-chip[data-to="redirect"],.df-chip[data-to="wallet"],.df-chip[data-to="github"],.df-chip[data-to="x"]{background:var(--rule)}
+.df-chip[data-to="floor"]{background:rgba(138,180,248,.12)}
+@media (prefers-reduced-motion:reduce){[class^="df-"]{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
+
+/* hover / active / focus styles from style-hover, style-active, style-focus */
+
