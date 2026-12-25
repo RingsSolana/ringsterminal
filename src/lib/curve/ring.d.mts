@@ -26,12 +26,13 @@ export type PairConfig = {
 };
 // opening fee: trades pay feeBps at first, falling to the coin's own fee over `seconds`
 export type Opening = { feeBps: number; seconds: number };
-// stakers, the creator's key, or the coin's own floor
-export type RewardsTo = "holders" | "creator" | "floor";
+// stakers, the creator's key, the coin's own floor or its loans
+export type RewardsTo = "holders" | "creator" | "floor" | "loans";
 // the same as the byte lib.rs `Payee` writes, the program has no other kinds
-export type RewardsKind = typeof HOLDERS | typeof CREATOR | typeof FLOOR;
+export type RewardsKind = typeof HOLDERS | typeof CREATOR | typeof FLOOR | typeof LOANS;
 /** lib.rs `Rewards`. For a floor coin `held` is the floor, `paid` what hand ins took out of it and `claims` how many
- * hand ins there were. */
+ * hand ins there were. A loans coin's `held` is its pot, `paid` what's lent out, `staked` the tokens locked under
+ * loans, `stakes` the loans open and `claims` all it made. */
 export type Rewards = {
   kind: RewardsKind;
   key: Address;
@@ -60,6 +61,8 @@ export type StakeAccount = {
   paid_window: number;
   created_at: number;
 };
+// lib.rs `Loan`
+export type LoanAccount = { mint: Address; key: Address; tokens: bigint; owed: bigint; created_at: number };
 export type Reserves = {
   base_sol: bigint;
   tokens_end: bigint;
@@ -92,8 +95,9 @@ export type Part = { list: Note[]; amount: bigint };
 // a trade piece: what it spends, and the piece itself once its payment is proved
 export type Ready<P> = { amount: bigint; ready: Promise<P> };
 /** What a payment signs (`hash`): for a trade its relay fee and the records its proceeds and refund get deposited with,
- * for a create the creator key, for a stake its key and the head of the payout `records` that come with it. On a
- * "create-buy" `relayFee` holds the first buy's lamports, signed in the relay fee's slot. */
+ * for a create the creator key, for a stake its key and the head of the payout `records` that come with it, for a
+ * loan its key and the record `to` it lends into, for a repay the loan's key. On a "create-buy" `relayFee` holds the
+ * first buy's lamports, signed in the relay fee's slot. */
 export type Terms = { relayFee: bigint; to?: Bytes; refund?: Bytes; key?: Address; head?: Bytes; records?: Bytes[]; minRate?: bigint; hash: Bytes };
 export type Payment = { data: Bytes; accounts: Meta[]; spends: Note[]; rest: Note; terms?: Terms };
 export type BuyPiece = { pay: Payment; relayFee: bigint; spend: bigint; to: Key; refund: Key; minTokensOut: bigint; ix: Ix; made?: Note[] };
@@ -106,6 +110,10 @@ export type ExitPiece = { pay: Payment; relayFee: bigint; amount: bigint; ix: Ix
 export type StakePiece = { pay: Payment; tokens: bigint; relayFee: bigint; key: Address; ix: Ix; made?: Note[] };
 // from RingWallet.stakePlan. short = the SOL its address still lacks befor the stake can open
 export type StakePlan = { list: Note[]; tokens: bigint; key: Address; address: Address; relayFee: bigint; short: bigint };
+// from RingWallet.loanPlan, short like a stake's
+export type LoanPlan = StakePlan;
+// to = the name of the record it lends into
+export type BorrowPiece = { pay: Payment; tokens: bigint; relayFee: bigint; key: Address; to: Key; minOut: bigint; ix: Ix; seed: Bytes; made?: Note[] };
 // a payout, an end or a claim as the history shows it
 export type Paid = { sig: string; amount: bigint; fee: bigint; time: number };
 // `id` names its key. payouts by number, refills by sig, `ended` once it's over
@@ -123,7 +131,9 @@ export type RingStake = {
 };
 // a coin whose creator rewards this ring claims, its claims by number
 export type RingCreator = { mint: Address; key: Address; id: string; claims: Map<number, Paid> };
-// a coin this ring made. kind = who its rewards go to: HOLDERS, CREATOR, FLOOR, or null for none
+// `id` names its key. owed: what it lent (lamports, or the pair coin on pair coins), `ended` once it's paid back
+export type RingLoan = { key: Address; id: string; mint: Address; tokens: bigint; owed: bigint; sig: string; slot: number; time?: number; ended?: Paid };
+// a coin this ring made. kind = who its rewards go to: HOLDERS, CREATOR, FLOOR, LOANS, or null for none
 export type RingMade = { mint: Address; name: string; symbol: string; sig: string; slot: number; time?: number; kind: RewardsKind | null };
 export type Move = Omit<ExitPiece, "amount">;
 // a trade piece before its payment is proved. there's no price in prove(expiry), so it can run ahead of the click
@@ -171,6 +181,10 @@ export type UnstakeEvent = { mint: Address; key: Address; tokens: bigint; amount
 export type ClaimEvent = { mint: Address; index: number; amount: bigint; fee: bigint; time: bigint };
 // `tokens` burned for `sol` into the ring, fee is the relayer's. floor and supply are what's left
 export type HandedInEvent = { mint: Address; tokens: bigint; sol: bigint; fee: bigint; floor: bigint; supply: bigint; time: bigint };
+// `tokens` locked under `key`'s loan of `amount`, fee the relayer's in SOL. pot, lent and locked are the coin's after
+export type BorrowedEvent = { mint: Address; key: Address; tokens: bigint; amount: bigint; fee: bigint; pot: bigint; lent: bigint; locked: bigint; time: bigint };
+// `amount` back in the pot, `tokens` back into the ring with `back`, the loan acct's SOL less the fee
+export type RepaidEvent = BorrowedEvent & { back: bigint };
 export type PairedEvent = { mint: Address; pair: Address };
 // a pair trade's swap: sol lamports for pair of the pair coin, either way
 export type SwappedEvent = { mint: Address; buy: boolean; sol: bigint; pair: bigint };
@@ -197,6 +211,8 @@ export type HistoryRecord = {
   handIn?: Text<HandedInEvent>;
   paired?: Text<PairedEvent>;
   swapped?: Text<SwappedEvent>;
+  borrowed?: Text<BorrowedEvent>;
+  repaid?: Text<RepaidEvent>;
 };
 // a kept record as pageRecord serves it: only what parsed reads
 export type PageRecord = Omit<HistoryRecord, "reader" | "opening" | "bonded" | "boosts" | "closed" | "created" | "trade" | "handIn" | "paired" | "swapped"> & {
@@ -258,6 +274,7 @@ export const EXTRA_FEES: number[];
 export const HOLDERS: 1;
 export const CREATOR: 2;
 export const FLOOR: 3;
+export const LOANS: 4;
 export const HAND_IN_BPS: bigint;
 export const MIN_STAKE: bigint;
 export const PAYOUT_MIN: bigint;
@@ -267,8 +284,10 @@ export const WINDOW: number;
 export const ROUND: "hour" | `${number} minutes`;
 export const CURVE_LEN: number;
 export const STAKE_LEN: number;
+export const LOAN_LEN: number;
 export const PAYOUT_RECORDS: number;
 export const KEY_CU: number;
+export const LOAN_CU: number;
 // Note.key of the ring key's own notes
 export const OWNER: "owner";
 export const SPENDS: number;
@@ -311,6 +330,7 @@ export function closeCurveIx(a: { authority: Address; mint: Address; to: Address
 export function readConfig(d: Buffer): Address;
 export function relayCost(client: Client): Promise<bigint>;
 export function stakeRent(client: Client): Promise<bigint>;
+export function loanRent(client: Client): Promise<bigint>;
 export function createCost(client: Client, paired?: boolean): Promise<bigint>;
 export function feeFor(rewards?: RewardsTo | null, extraBps?: number): number;
 export function takesExtra(rewards?: RewardsTo | null): boolean;
@@ -337,6 +357,13 @@ export function payoutIx(c: Curve, key: Address, o: { tree: Address; relayer: Ad
 export function refillIx(mint: Address, key: Address, o: { relayer: Address; head: Bytes; relayFee: bigint }): Promise<Ix>;
 export function unstakeIx(c: Curve, o: { key: Address; tree: Address; relayer: Address; dueTo: Address; tokensTo: Bytes; solTo: Bytes; relayFee: bigint }): Promise<Ix>;
 export function claimCreatorIx(c: Curve, o: { key: Address; tree: Address; relayer: Address; to: Bytes; relayFee: bigint }): Ix;
+export function loanAddress(mint: Address, key: Address): Promise<Address>;
+export function readLoan(d: Buffer): LoanAccount;
+type Repay = { key: Address; tree: Address; relayer: Address; tokensTo: Bytes; solTo: Bytes; relayFee: bigint };
+export function borrowIx(c: Curve, tree: Address, payment: Payment, o: { minOut?: bigint; relayer: Address } & Partial<Terms>): Promise<Ix>;
+export function repayIx(c: Curve, payment: Payment, o: Repay): Promise<Ix>;
+export function borrowPairIx(c: Curve, tree: Address, payment: Payment, o: { minOut?: bigint; relayer: Address } & Partial<Terms>): Promise<Ix>;
+export function repayPairIx(c: Curve, payment: Payment, o: Repay): Promise<Ix>;
 // the kit Transaction a relayer sends a key-signed ix in
 export function keySignedTx(ix: Ix, relayer: Address, lifetime: { blockhash: string; lastValidBlockHeight: bigint | number | string }): Transaction;
 export function keySignature(tx: Transaction, seed: Bytes): Bytes;
@@ -383,9 +410,13 @@ export function claimEvent(logs: readonly string[]): ClaimEvent | undefined;
 export function handedInEvent(logs: readonly string[]): HandedInEvent | undefined;
 export function pairedEvent(logs: readonly string[]): PairedEvent | undefined;
 export function swappedEvent(logs: readonly string[]): SwappedEvent | undefined;
+export function borrowedEvent(logs: readonly string[]): BorrowedEvent | undefined;
+export function repaidEvent(logs: readonly string[]): RepaidEvent | undefined;
 export function rewardsPart(fee: bigint, feeBps: number): bigint;
 // 0n where the program refuses the hand in (all of the supply, or dust that pays nothing), it doesnt throw for that
 export function quoteHandIn(floor: bigint, supply: bigint, tokens: bigint): bigint;
+// 0n where the program refuses the loan, like quoteHandIn
+export function quoteLoan(rewards: Pick<Rewards, "held" | "paid">, supply: bigint, tokens: bigint): bigint;
 export function windowEnd(now: number): number;
 export function streamAt(rewards: Rewards, now: number): Rewards;
 export function earned(from: bigint, to: bigint, tokens: bigint): bigint;
@@ -421,8 +452,9 @@ export class RingWallet {
   client: Client;
   utxos: Note[];
   trades: OwnTrade[]; // own trades, oldest first, as the history shows them
-  // stakes by key; creators (coins whose creator rewards it claims) and made (coins it made) by mint
+  // stakes and loans by key; creators (coins whose creator rewards it claims) and made (coins it made) by mint
   stakes: Map<string, RingStake>;
+  loans: Map<string, RingLoan>;
   creators: Map<string, RingCreator>;
   made: Map<string, RingMade>;
   next: number;
@@ -434,7 +466,7 @@ export class RingWallet {
   key(i: Key): Keypair;
   blinding(i: Key): Bytes;
   take(): number;
-  payKey(what: "change" | "out" | "refund" | "stake" | "creator", spends: Note[]): string;
+  payKey(what: "change" | "out" | "refund" | "stake" | "creator" | "loan", spends: Note[]): string;
   signKey(id: string): { seed: Bytes; address: Address };
   payoutRecords(key: Address, from: number, count: number): Promise<Bytes[]>;
   recipientBytes(i: Key): Bytes;
@@ -448,7 +480,7 @@ export class RingWallet {
     asset: Address; amount: bigint; to: Address; payer: Address; mint?: Address; spends?: Note[];
     // relayFee is the relayer's, except on "create-buy": there it's the first buy's lamports (see Terms)
     trade?: {
-      side: "buy" | "sell" | "hand-in" | "create" | "create-buy" | "stake" | "buy-pair" | "sell-pair" | "create-pair" | "create-buy-pair";
+      side: "buy" | "sell" | "hand-in" | "create" | "create-buy" | "stake" | "borrow" | "repay" | "buy-pair" | "sell-pair" | "create-pair" | "create-buy-pair";
       mint: Address; relayFee?: bigint; creator?: boolean; key?: Address; minRate?: bigint; pairMint?: Address;
     };
     expiry?: number; prover?: Client;
@@ -484,12 +516,19 @@ export class RingWallet {
   stakesFor(mint: Address): number;
   stakePlan(o: { c: Curve; amount: bigint }): Promise<StakePlan>;
   stakePiece(o: { c: Curve; plan: StakePlan; relayer: Address }): Promise<StakePiece>;
+  parked(c: Curve, amount: bigint, what: "stake" | "loan", addressOf: (mint: Address, key: Address) => Promise<Address>): Promise<{ list: Note[]; tokens: bigint; key: Address; address: Address; has: bigint }>;
+  loanPlan(o: { c: Curve; amount: bigint }): Promise<LoanPlan>;
+  borrowPiece(o: { c: Curve; plan: LoanPlan; relayer: Address; minOut: bigint }): Promise<BorrowPiece>;
+  borrowed(p: BorrowPiece, logs: readonly string[], asset?: Address): BorrowedEvent;
+  repayment(c: Curve, loan: RingLoan, relayer: Address): Promise<Payment>;
+  repayIx(c: Curve, loan: RingLoan, pay: Payment, o: { relayer: Address; relayFee: bigint }): Promise<Ix>;
+  repaid(loan: RingLoan, pay: Payment, ev: RepaidEvent, sig: string): Note[];
   staked(p: StakePiece, landed: { sig: string; slot: number }, mint: Address): void;
   unstakeIx(c: Curve, s: RingStake, o: { relayer: Address; dueTo: Address; relayFee: bigint }): Promise<Ix>;
   unstaked(s: RingStake, ev: UnstakeEvent, sig: string, pair?: { mint: Address; sol: bigint }): Note[];
   claimIx(c: Curve, creator: RingCreator, o: { relayer: Address; relayFee: bigint; index: number; relayerPair?: Address }): Ix;
   claimed(creator: RingCreator, ev: ClaimEvent, sig: string, index?: number, asset?: Address): Note[];
-  seedOf(entry: RingStake | RingCreator): Bytes;
+  seedOf(entry: RingStake | RingCreator | RingLoan): Bytes;
   exitPieces(o: { to: Address; amount: bigint; relayer: Address }): Promise<Ready<ExitPiece>[]>;
   exitInPieces(o: { to: Address; amount: bigint; relayer: Address }): Promise<ExitPiece[]>;
   exited(p: ExitPiece | Move): void;

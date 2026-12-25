@@ -1,11 +1,12 @@
 // USDC pair coins on devnet's rings_curve (the copy .env.devnet.local names), straight against Helius's devnet pool,
 // indexer and prover and the Raydium pool the pair's settings name (curve-pair-devnet.mjs sets those). the member
 // only ever pays and gets SOL; rewards, hand ins and a bonding buy's leftover stay USDC, and USDC leaves the ring for
-// a wallet as USDC. the relayer is the one the config names, its key from .env.devnet.local. three coins:
+// a wallet as USDC. the relayer is the one the config names, its key from .env.devnet.local. four coins:
 //   floor    made w/ a first buy, a buy, a sell, the buy that bonds (leftover back in USDC), a hand in, boosts, sold
 //            off, the platform's fees claimed
 //   creator  made w/o a buy, a buy, refusals, the creator's claim, sold off
 //   holders  made w/o a buy, a buy, a stake, a payout refused (nothing earned this hour), the unstake, sold off
+//   loans    made w/o a buy, a buy, a sell, a loan in USDC and its repay (each w/ a refusal), sold off
 // then USDC out to a fresh wallet and the SOL left back to the deployer. refusals are simulated, a miss fails the run.
 // pair coins can't be closed, so their accts stay. a site on the same program (3101) may boost the floor coin too
 //   node scripts/curve-pair-devnet-e2e.mjs
@@ -30,9 +31,9 @@ import { setting } from "./curve-devnet-id.mjs";
 import {
   CONFIG, CURVE, LOADER, MAX_RELAY_FEE, NATIVE_MINT, OWNER, RATE_ONE, ROUTE, RingWallet, TOKEN, TOTAL_SUPPLY, WSOL, boostEvents, boostIx, buyIx, buyPairIx,
   claimCreatorPairIx, claimEvent, claimFeesPairIx, createAndBuyPairIx, createCost, createPairIx, createdEvent, curveAccounts, exitPairIxs, exitVault,
-  handInPairIx, handedInEvent, keySignature, keySignedTx, openTokenAccountIx, pairAddress, pairedEvent, payoutChain, payoutPairIx, pda, quoteBuy, quoteHandIn,
-  quoteBoost, quoteSell, readConfig, readCurve, readPair, relayCost, ringFetch, sellPairIx, stakeAddress, swappedEvent, tokenAccount, tradeEvent, u64, u8, unstakeEvent,
-  unstakePairIx,
+  handInPairIx, handedInEvent, keySignature, keySignedTx, loanAddress, openTokenAccountIx, pairAddress, pairedEvent, payoutChain, payoutPairIx, pda, quoteBuy,
+  quoteHandIn, quoteBoost, quoteLoan, quoteSell, readConfig, readCurve, readPair, relayCost, repaidEvent, ringFetch, sellPairIx, stakeAddress, swappedEvent,
+  tokenAccount, tradeEvent, u64, u8, unstakeEvent, unstakePairIx,
 } from "./curve-ring.mjs";
 import { inPair, minRateOf, pairsOn, poolRoute, quotePool, readPool } from "../src/lib/curve/pairs.mjs";
 import { fund } from "./curve-fund.mjs";
@@ -42,16 +43,18 @@ const { KEY, hide } = heliusKey({ logs: true });
 
 const HOST = "https://devnet.helius-rpc.com";
 const CU = 1_400_000;
-const ENTRY = 120_000_000n;
+const ENTRY = 200_000_000n;
 const FIRST = 4_000_000n;
 const BUY = 4_000_000n;
 const SMALL = 3_000_000n;
+// a pair loan counts in USDC units: this buy makes it a hundred or so, not one
+const LOAN_BUY = 40_000_000n;
 // what a swap may give under its quote, and a curve under its own (bps)
 const SLIP = 100n;
 // a tx w/ two sigs, what the relayer pays to send a key signed one
 const KEY_SEND = 10_000n;
 const BOOST_SECONDS = 300;
-// what alice's ring has left for the buy that bonds
+// the most alice's ring puts in the buy that bonds
 const BOND_MAX = 50_000_000n;
 
 const log = (...a) => console.log(...a.map(hide));
@@ -211,14 +214,12 @@ async function books(c) {
 }
 
 // ---- a fresh curve fills w/ about this much USDC and the buy that bonds gets it from the pool. a pool too thin for
-// that ends the run here, before anything is sent
+// that leaves the buy that bonds and the boosts out of the run, its last line says so
 const shape = { base_sol: P.base, tokens_end: P.tokensEnd, curve_tokens: P.curveTokens, sol_reserve: 0n, tokens_for_sale: P.curveTokens, pool_tokens: 0n, bonded: false };
 const fill = (quoteBuy({ ...shape, fee_bps: 150 }, 10n ** 15n).solIn * 105n) / 100n;
 const bondAt = fill < pool.reserves[1 - pool.mints.indexOf(NATIVE_MINT)] ? solFor(pool, fill) : 0n;
-if (!bondAt || bondAt > BOND_MAX) {
-  log("the pool can't fill a curve now:", bondAt ? `${sol(bondAt)} SOL` : "nothing", "gets", usd(fill), "USDC, alice has", sol(BOND_MAX), "for it | nothing sent");
-  process.exit(1);
-}
+const bonds = !!bondAt && bondAt <= BOND_MAX;
+if (!bonds) log("the pool can't fill a curve now:", bondAt ? `${sol(bondAt)} SOL` : "nothing", "gets", usd(fill), "USDC, alice has", sol(BOND_MAX), "for it | no buy that bonds, no boosts");
 
 // ---- alice's ring, filled from her wallet the way the site does it. the deployer covers it
 const alice = await generateKeyPairSigner();
@@ -317,16 +318,19 @@ async function sell(c, amount, label = "sell") {
   return { ev, sw, b };
 }
 
-// ---- the floor coin: a first buy, a buy, a sell of half, then the buy that bonds
+// ---- the floor coin: a first buy, a buy, a sell of half, then the buy that bonds if the pool can take it
 const F = await make("Pair Floor", "PFLR", "floor", FIRST);
 await buy(F, BUY);
 await sell(F, A.balance(F.mint) / 2n, "sell of half");
 let fb = await books(F);
-pool = await readPool(rpc, pair);
-const toBond = quoteBuy(fb.s, 10n ** 15n).solIn;
-const bonding = await buy(F, solFor(pool, (toBond * 105n) / 100n) + (await relayCost(client)), "buy that bonds");
-check("the floor coin bonded, its leftover back in USDC", bonding.b.s.bonded && bonding.back > 0n);
-const bondedAt = Number(bonding.b.s.bonded_at);
+let bondedAt = 0;
+if (bonds) {
+  pool = await readPool(rpc, pair);
+  const toBond = quoteBuy(fb.s, 10n ** 15n).solIn;
+  const bonding = await buy(F, solFor(pool, (toBond * 105n) / 100n) + (await relayCost(client)), "buy that bonds");
+  check("the floor coin bonded, its leftover back in USDC", bonding.b.s.bonded && bonding.back > 0n);
+  bondedAt = Number(bonding.b.s.bonded_at);
+}
 
 // ---- a hand in of a third of alice's floor coins: the floor pays USDC, the relay fee too
 async function handIn(c, tokens) {
@@ -377,7 +381,7 @@ async function boost(c) {
   log("  ", r.sig);
   return ev;
 }
-await boost(F);
+if (bonds) await boost(F);
 
 // ---- the creator's coin, made w/o a buy, and the holders' one
 const C = await make("Pair Creator", "PCRT", "creator");
@@ -421,14 +425,18 @@ check("the creator's claim", claim.amount === cb.s.rewards.held - claimFee && cl
 log("creator's claim on PCRT:", usd(claim.amount), "USDC into the ring + relay fee", usd(claimFee), "| relayer's SOL change", r.payer, "| books ok", claimed.ok, "| cu", r.cu, "| bytes", r.size);
 log("  ", r.sig);
 
-// ---- a stake of all alice's holders coins: its SOL goes to the stake's address first, then the stake
-const plan = await A.stakePlan({ c: H, amount: A.balance(H.mint) });
-if (plan.short > 0n) {
+// a stake's or loan's SOL: what its address lacks goes there first
+async function fundAt(plan) {
+  if (plan.short <= 0n) return;
   for (const x of await A.exitInPieces({ to: plan.address, amount: plan.short + (await relayCost(client)), relayer: relayer.address })) {
     sent(await send([x.ix], [relayer]));
     A.exited(x);
   }
 }
+
+// ---- a stake of all alice's holders coins: its SOL goes to the stake's address first, then the stake
+const plan = await A.stakePlan({ c: H, amount: A.balance(H.mint) });
+await fundAt(plan);
 const sp = await A.stakePiece({ c: H, plan, relayer: relayer.address });
 r = sent(await send([sp.ix], [relayer]));
 A.staked(sp, r, H.mint);
@@ -455,19 +463,62 @@ check("the unstake", un.tokens === plan.tokens && hb.s.rewards.staked === 0n && 
 log("unstake on PHLD:", un.tokens, "tokens back | earned", usd(un.amount), "USDC | SOL back", sol(parked - un.fee), "of", sol(parked), "| relayer's balance change", r.payer, "| books ok", hb.ok, "| cu", r.cu);
 log("  ", r.sig);
 
-// ---- the two small coins sold off
+// ---- the loans coin: a loan in USDC on half alice's coins, its key signs and its SOL went to its address first
+const Ln = await make("Pair Loans", "PLNS", "loans");
+await buy(Ln, LOAN_BUY);
+await sell(Ln, A.balance(Ln.mint) / 2n, "sell of half");
+let lb = await books(Ln);
+const loanPlan = await A.loanPlan({ c: Ln, amount: A.balance(Ln.mint) / 2n });
+await fundAt(loanPlan);
+const quote = quoteLoan(lb.s.rewards, lb.supply, loanPlan.tokens);
+const greedy = await A.borrowPiece({ c: Ln, plan: loanPlan, relayer: relayer.address, minOut: quote + 1n });
+await refused("a pair loan asking more than the pot lends", async () => simulated(await keySigned(greedy.ix, greedy.seed, greedy.key)), "Slippage");
+const lp = await A.borrowPiece({ c: Ln, plan: loanPlan, relayer: relayer.address, minOut: quote });
+r = sent(await submit(await keySigned(lp.ix, lp.seed, lp.key)));
+const lent = A.borrowed(lp, r.logs, USDC);
+lb = await books(Ln);
+check("the pair loan", lent.tokens === loanPlan.tokens && lent.amount === quote && quote > 1n && lb.s.rewards.paid === quote && lb.s.rewards.staked === loanPlan.tokens && lb.s.rewards.stakes === 1);
+check("the pair loan: the relayer paid back exactly", r.payer === 0n);
+log("loan on PLNS:", lent.tokens, "tokens locked ->", usd(lent.amount), "USDC into the ring | relay fee", lent.fee, "lamports | pot", usd(lb.s.rewards.held), "USDC, lent", usd(lb.s.rewards.paid),
+  "| relayer's balance change", r.payer, "| books ok", lb.ok, "| cu", r.cu, "| bytes", r.size);
+log("  ", r.sig);
+
+// ---- paid back out of that USDC: the coins and the loan acct's SOL come back into the ring
+const loan = A.loans.get(lp.key);
+const loanAt = await loanAddress(Ln.mint, loan.key);
+const parkedLoan = await balance(loanAt);
+const repayFee = (await relayCost(client)) + 5_000n;
+const repayOf = async (pay) => keySigned(await A.repayIx(Ln, loan, pay, { relayer: relayer.address, relayFee: repayFee }), A.seedOf(loan), loan.key);
+p = await A.withdrawal({ asset: USDC, amount: loan.owed - 1n, to: Ln.pair.vault, payer: relayer.address, mint: USDC, trade: { side: "repay", mint: Ln.mint, key: loan.key } });
+await refused("a pair repay short of what it lent", async () => simulated(await repayOf(p)), "BadPayment");
+p = await A.repayment(Ln, loan, relayer.address);
+r = sent(await submit(await repayOf(p)));
+const repaid = repaidEvent(r.logs);
+A.repaid(loan, p, repaid, r.sig);
+lb = await books(Ln);
+check("the pair repay", repaid.amount === loan.owed && repaid.tokens === loan.tokens && repaid.back === parkedLoan - repaid.fee && lb.s.rewards.paid === 0n && lb.s.rewards.staked === 0n
+  && lb.s.rewards.stakes === 0 && !(await account(loanAt)));
+check("the pair repay: the relayer paid back exactly", r.payer === 0n);
+log("repay on PLNS:", usd(repaid.amount), "USDC back in the pot ->", repaid.tokens, "tokens and", sol(repaid.back), "SOL back in the ring | relay fee", repaid.fee, "| pot", usd(lb.s.rewards.held),
+  "USDC | relayer's balance change", r.payer, "| books ok", lb.ok, "| cu", r.cu, "| bytes", r.size);
+log("  ", r.sig);
+
+// ---- the three small coins sold off
 await sell(C, A.balance(C.mint), "sell of all");
 await sell(H, A.balance(H.mint), "sell of all");
+await sell(Ln, A.balance(Ln.mint), "sell of all");
 
 // ---- the floor coin's last boost (the rest of that reserve to the fees), then sold off and its fees claimed
-const wait = bondedAt + BOOST_SECONDS + 2 - (await now());
-if (wait > 0) {
-  log("waiting", wait, "s for the floor coin's last boost");
-  await sleep(wait * 1_000);
+if (bonds) {
+  const wait = bondedAt + BOOST_SECONDS + 2 - (await now());
+  if (wait > 0) {
+    log("waiting", wait, "s for the floor coin's last boost");
+    await sleep(wait * 1_000);
+  }
+  await boost(F);
+  fb = await books(F);
+  check("the boost ran its course, the rest of that reserve in the fees", fb.s.base_sol >= fb.s.pair.boost);
 }
-await boost(F);
-fb = await books(F);
-check("the boost ran its course, the rest of that reserve in the fees", fb.s.base_sol >= fb.s.pair.boost);
 await sell(F, A.balance(F.mint), "sell of all");
 fb = await books(F);
 const programData = await pda([enc.encode(CURVE)], LOADER);
@@ -518,11 +569,11 @@ log("SOL out:", sol(left), "| the wallet got", sol(got), "| all back w/ the depl
 
 const end = await balance(deployer.address);
 log("relayer: SOL", relayed, "lamports net over the run (the wallet's USDC acct rent came back), USDC fees", usd((await held(relayerUsdc)) - startUsdc));
-log("devnet SOL spent", sol(start - end), "(3 coins' rent stays: pair coins don't close) | deployer has", sol(end), "| alice's ring: SOL", A.balance(SOL_MINT), "USDC", usdcIn(),
-  "| coins", [F, C, H].map((c) => `${c.symbol} ${c.mint}`).join(", "));
+log("devnet SOL spent", sol(start - end), "(4 coins' rent stays: pair coins don't close) | deployer has", sol(end), "| alice's ring: SOL", A.balance(SOL_MINT), "USDC", usdcIn(),
+  "| coins", [F, C, H, Ln].map((c) => `${c.symbol} ${c.mint}`).join(", "));
 if (failed) {
   log(failed, "check(s) FAILED");
   process.exit(1);
 }
-log("all checks passed");
+log("all checks passed", bonds ? "" : "| left out: the buy that bonds and the boosts, the pool was too thin");
 process.exit(0);

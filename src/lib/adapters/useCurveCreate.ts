@@ -1,9 +1,9 @@
 "use client";
 // Making a coin. details + picture are saved first, then the relayer makes the coin, paid out of the member's ring,
 // with an optional first buy in the same payment (at the coin's own fee). rewards can go to its stakers, its creator
-// or someone else it names (wallet, GitHub or X, Rings pays them), or the Rising floor vow keeps that part in the coin.
-// creator and floor coins can add an extra fee on top. its curve can run in a pair coin (USDC) instead of SOL: trades
-// still pay and get SOL, swapped through that coin's pool.
+// or someone else it names (wallet, GitHub or X, Rings pays them), or a vow keeps that part in the coin (the Rising
+// floor, or a loan pot). creator, floor and loans coins can add an extra fee on top. its curve can run in a pair coin
+// (USDC) instead of SOL: trades still pay and get SOL, swapped through that coin's pool.
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { Address } from "@solana/kit";
 import { coinHref } from "@/lib/curve/links";
@@ -22,8 +22,9 @@ import { everyText, NEW_CURVE_TEXT, logoOf, PAIRS, pairUnit, unitMoney, unitText
 import type { PayTerms } from "./useCurveRewards";
 
 // openFee is a percent ("" = none), openMinutes how long it falls. rewards "redirect" means someone else, which on
-// chain is a creator coin whose key is Rings'. vows: "floor" keeps the rewards part in the coin. extraFee: percent on
-// top ("", "1", "2" or "3"), creator and floor coins only. pair: "" = SOL, else the pair coin's symbol its curve runs in
+// chain is a creator coin whose key is Rings'. vows: "floor" or "loans" keeps the rewards part in the coin. extraFee:
+// percent on top ("", "1", "2" or "3"), creator, floor and loans coins only. pair: "" = SOL, else the pair coin's symbol
+// its curve runs in
 type Draft = {
   name: string; ticker: string; description: string; website: string; x: string; telegram: string; firstBuy: string; openFee: string; openMinutes: string;
   rewards: "" | ring.RewardsTo | "redirect"; vows?: string[]; extraFee?: string; pair?: string;
@@ -69,7 +70,6 @@ const VOWS = {
   title: "Which vow will it keep?",
   intro: "Picked now and kept for the coin's whole life.",
   sealed: "Sealed when the coin is made. The creator can't change it later.",
-  rewardsTaken: `Rising floor takes the ${PART}: this coin pays no other rewards.`,
   choices: [
     {
       value: "floor",
@@ -77,6 +77,15 @@ const VOWS = {
       fee: `${FEES.rewards} a trade`,
       about: `${PART} of every trade stays in the coin as its floor. Anyone can hand coins in for 98% of their share: they're burned, so the floor under each coin only goes up.`,
       takesRewards: true,
+      to: "its floor",
+    },
+    {
+      value: "loans",
+      name: "Loans",
+      fee: `${FEES.rewards} a trade`,
+      about: `${PART} of every trade fills a loan pot. Holders lock coins and borrow 98% of their share of it, free and with no deadline. Paying the same back unlocks them, they're never sold.`,
+      takesRewards: true,
+      to: "its loan pot",
     },
   ],
 };
@@ -90,9 +99,15 @@ const REDIRECT_CHOICE = {
 const REDIRECT_INTRO = `A coin can pay part of every trade's fee to its stakers, its creator or someone else. Without rewards its trades pay ${FEES.plain}; with them, ${FEES.rewards}.`;
 const KIND_NAME: Record<RedirectKind, string> = { wallet: "Wallet", github: "GitHub", x: "X" };
 const PLACEHOLDER: Record<RedirectKind, string> = { wallet: "Wallet address", github: "GitHub username", x: "X handle" };
-const floorOn = (d: Draft) => !!d.vows?.includes("floor");
-// rewards kind as the chain sees it, wich is the floor's whenever that vow is on
-const kindOf = (d: Draft): ring.RewardsTo | null => (floorOn(d) ? "floor" : d.rewards === "redirect" ? "creator" : d.rewards || null);
+// the vow that keeps the rewards part, if one's on
+const vowOf = (d: Draft) => VOWS.choices.find((v) => d.vows?.includes(v.value)) ?? null;
+// rewards kind as the chain sees it, wich is the vow's whenever one is on
+const kindOf = (d: Draft): ring.RewardsTo | null => {
+  const vow = vowOf(d)?.value;
+  return vow === "floor" || vow === "loans" ? vow : d.rewards === "redirect" ? "creator" : d.rewards || null;
+};
+// the vows, worded for the one picked
+const vowsOf = (d: Draft) => ({ ...VOWS, rewardsTaken: `${vowOf(d)?.name ?? "The vow"} takes the ${PART}: this coin pays no other rewards.` });
 // the extra fee in bps: 0 unless the fee mode takes one, whatever the field still holds
 const extraIn = (d: Draft) => {
   const bps = Math.round(Number(d.extraFee || 0) * 100);
@@ -104,7 +119,8 @@ const openingIn = (d: Draft, base: number) => (kindOf(d) ? openingOf(d.openFee, 
 function extraOf(d: Draft, found: Found | null) {
   const to = kindOf(d);
   if (!to) return null;
-  if (to === "floor") return "its floor";
+  const vow = vowOf(d);
+  if (vow) return vow.to;
   if (to === "holders") return "its stakers";
   if (d.rewards !== "redirect") return "you, the creator";
   return found ? `${found.kind === "wallet" ? "the " : ""}${redirectWords(found)}` : "whoever you name";
@@ -130,8 +146,8 @@ function extraPickOf(d: Draft, to: string | null) {
 function extraOffOf(d: Draft) {
   const kind = kindOf(d);
   if (ring.takesExtra(kind)) return "";
-  if (kind === "holders") return `A stakers coin always pays ${FEES.rewards}. An extra fee is for coins whose ${PART} goes to their creator, someone else or the Rising floor.`;
-  return `A coin with no fee mode pays ${FEES.plain} and can't have an extra fee. Pick Creator, Someone else or the Rising floor first.`;
+  if (kind === "holders") return `A stakers coin always pays ${FEES.rewards}. An extra fee is for coins whose ${PART} goes to their creator, someone else, the Rising floor or Loans.`;
+  return `A coin with no fee mode pays ${FEES.plain} and can't have an extra fee. Pick Creator, Someone else, the Rising floor or Loans first.`;
 }
 // a pair coin's are in the pair coin, at the pool's price
 function payNote(kind: RedirectKind, pays: PayTerms | null, pair: Pair | undefined, pool: Pool | null) {
@@ -300,7 +316,7 @@ export function useCurveCreate() {
     async (d: Draft, to: Found | null) => {
       const fail = (error: string) => setCreate((c) => ({ ...c, state: "failed", tries: c.tries + 1, error }));
       if (!member) return fail("Open your ring first.");
-      const redirect = !floorOn(d) && d.rewards === "redirect";
+      const redirect = !vowOf(d) && d.rewards === "redirect";
       if (redirect && !to) return fail("Find who the rewards go to first.");
       const name = d.name.trim();
       const symbol = d.ticker.trim().replace(/^\$/, "");
@@ -359,7 +375,7 @@ export function useCurveCreate() {
     const over = fill !== null && first >= fill;
     // a pair coin's curve is in its pair coin, in $
     const shape = pair ? { curveStart: unitMoney(PAIR_START, pairUnit(pair)), curveEnd: unitMoney(ring.endCap(PAIR_CURVE, PAIR_START), pairUnit(pair)) } : NEW_CURVE_TEXT;
-    const redirect = !floorOn(draft) && draft.rewards === "redirect";
+    const redirect = !vowOf(draft) && draft.rewards === "redirect";
     const found = lookup.found;
     const picked = openingIn(draft, base);
     const { opening, feeBad, minutesBad } = picked;
@@ -375,7 +391,7 @@ export function useCurveCreate() {
       limits: LIMITS,
       fees: FEES,
       rewardsPick: offered.kinds.length ? { ...REWARDS, intro: REDIRECT_INTRO, choices: [...REWARDS.choices, REDIRECT_CHOICE] } : REWARDS,
-      vowsPick: VOWS,
+      vowsPick: vowsOf(draft),
       extraPick: extraPickOf(draft, extra),
       extraOff: extraOffOf(draft),
       redirectPick: offered.kinds.length

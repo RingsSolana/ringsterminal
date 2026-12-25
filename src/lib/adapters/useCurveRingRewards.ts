@@ -1,7 +1,8 @@
 "use client";
-// Rewards part of the ring page (RingsCurveDeskRingRewards): the ring's live stakes, the coins it made with their
-// creator rewards to claim (or whoever else gets them), and the payouts and claims so far. built from the ring's
-// history plus the coins' accounts. a pair coin's rewards are in its pair coin (USDC), so totals go per coin they're in
+// Rewards part of the ring page (RingsCurveDeskRingRewards): the ring's live stakes, its open loans, the coins it made
+// with their creator rewards to claim (or whoever else gets them), and the payouts and claims so far. built from the
+// ring's history plus the coins' accounts. a pair coin's rewards and loans are in its pair coin (USDC), so totals go
+// per coin they're in
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { Address } from "@solana/kit";
 import { coinHref } from "@/lib/curve/links";
@@ -19,7 +20,7 @@ import { usePoll } from "@/lib/hooks";
 import * as F from "@/lib/format";
 import { solscanAccount, solscanTx } from "@/lib/network";
 import { PAIRS, pairUnit, SOL_UNIT, sums, unitMoney, unitOf, unitText, type ApiCoin, type Unit } from "./shared";
-import { claimCreator } from "./useCurveRewards";
+import { claimCreator, loanRow, repayLoan } from "./useCurveRewards";
 
 const HISTORY = 50;
 const sum = (list: { amount: bigint }[]) => list.reduce((t, p) => t + p.amount, 0n);
@@ -38,6 +39,8 @@ export type RingRewardsProps = {
     claim: { amount: string; can: boolean; label: string; onClaim?: () => void } | null;
   }[];
   history: { key: string; time: string; ago: string; kind: "payout" | "claim"; tk: string; text: string; amount: string; href: string | null }[];
+  loans?: (ReturnType<typeof loanRow> & { tk: string; name: string; img: string | null; mono: string; href: string })[];
+  loansNote?: string | null;
   historyNote: string | null;
   status: Status;
 } | null;
@@ -57,7 +60,11 @@ export function useCurveRingRewards(o: { member: MemberRing | null; board: ApiCo
     return member ? member.rewardsAll() : { stakes: [], creators: [], made: [] };
   }, [member, version]);
   const active = useMemo(() => mine.stakes.filter((s) => !s.ended).sort((a, b) => b.slot - a.slot), [mine]);
-  const mints = [...new Set([...active.map((s) => s.mint), ...mine.made.map((m) => m.mint), ...mine.creators.map((c) => c.mint)])].sort().join(",");
+  const lent = useMemo(() => {
+    void version;
+    return member ? member.loansAll().filter((l) => !l.ended).sort((a, b) => b.slot - a.slot) : [];
+  }, [member, version]);
+  const mints = [...new Set([...active.map((s) => s.mint), ...lent.map((l) => l.mint), ...mine.made.map((m) => m.mint), ...mine.creators.map((c) => c.mint)])].sort().join(",");
   const keys = active.map((s) => `${s.mint}:${s.key}`).join(",");
 
   const read = useCallback(async () => {
@@ -92,13 +99,14 @@ export function useCurveRingRewards(o: { member: MemberRing | null; board: ApiCo
     return () => clearInterval(t);
   }, [keys]);
 
-  const claimRewards = useCallback(
-    async (mint: Address, symbol: string, u: Unit) => {
+  // a claim or a pay back: busy on key + its status, its end status (or the error's), then the refresh
+  const act = useCallback(
+    async (key: string, text: string, work: (m: MemberRing) => Promise<NonNullable<Status>>) => {
       if (!member) return;
-      setBusy(mint);
-      setStatus({ tone: "busy", text: `Claiming $${symbol}'s creator rewards`, href: null });
+      setBusy(key);
+      setStatus({ tone: "busy", text, href: null });
       try {
-        setStatus(await claimCreator(member, mint, symbol, u));
+        setStatus(await work(member));
       } catch (e) {
         setStatus({ tone: "failed", text: errorText(e), href: null });
       } finally {
@@ -109,10 +117,15 @@ export function useCurveRingRewards(o: { member: MemberRing | null; board: ApiCo
     },
     [member, touch, read],
   );
+  const claimRewards = useCallback(
+    (mint: Address, symbol: string, u: Unit) => act(mint, `Claiming $${symbol}'s creator rewards`, (m) => claimCreator(m, mint, symbol, u)),
+    [act],
+  );
+  const repay = useCallback((key: Address, symbol: string) => act(key, "Paying the loan back", (m) => repayLoan(m, key, symbol)), [act]);
 
   return useMemo((): RingRewardsProps => {
     void ticks;
-    if (!member || (!mine.stakes.length && !mine.made.length && !mine.creators.length)) return null;
+    if (!member || (!mine.stakes.length && !lent.length && !mine.made.length && !mine.creators.length)) return null;
     const now = member.chainNow();
     const byMint = new Map((board ?? []).map((c) => [c.mint, c]));
     const madeBy = new Map<string, (typeof mine.made)[number]>(mine.made.map((m) => [m.mint, m]));
@@ -197,11 +210,19 @@ export function useCurveRingRewards(o: { member: MemberRing | null; board: ApiCo
         } else if (goesTo === "floor") {
           const n = r?.rewards?.claims ?? 0;
           stats.push({ label: "Floor", value: r?.rewards ? unitText(r.rewards.held, u) : none }, { label: "Handed in", value: !r?.rewards ? none : n ? `${F.int(n)} · ${unitText(r.rewards.paid, u)}` : "None yet" });
+        } else if (goesTo === "loans") {
+          stats.push({ label: "Pot", value: r?.rewards ? unitText(r.rewards.held, u) : none }, { label: "Lent out", value: r?.rewards ? unitText(r.rewards.paid, u) : none });
         }
         return { mint, tk: c.tk, name: c.name, img: c.img, mono: c.mono, href: c.href, rewardsTo: goesTo, fee: r ? feeText(r.fee_bps) : "", to, stats, claim };
       });
 
     const nowMs = Date.now();
+    const loans = lent.map((l) => {
+      const c = coin(l.mint);
+      const p = pairOf(l.mint);
+      const has = p ? member.held(p.mint) : member.sol();
+      return { ...loanRow(l, c.tk, unitAt(l.mint), { has, busy, idle: busy === null, now: nowMs, repay: (k) => void repay(k, c.symbol) }), tk: c.tk, name: c.name, img: c.img, mono: c.mono, href: c.href };
+    });
     const rows = [
       ...mine.stakes.flatMap((s) => {
         const tk = coin(s.mint).tk;
@@ -225,11 +246,12 @@ export function useCurveRingRewards(o: { member: MemberRing | null; board: ApiCo
     const pairMin = active.map((s) => byMint.get(s.mint)?.pair).find((p) => !!p);
 
     return {
-      totals, stakes, made, history, status,
+      totals, stakes, made, history, status, loans,
+      loansNote: loans.length ? "A loan keeps its coins locked till you pay back what it lent: no deadline, and nothing is ever sold. Pay it back here or on the coin's page." : null,
       stakesNote: stakes.length
         ? `Paid every ${ring.ROUND === "hour" ? "hour" : ring.ROUND} into your ring, by your share of all the coins staked, once a stake has earned at least ${F.sol(ring.PAYOUT_MIN)}${pairMin ? ` (${unitText(pairMin.payoutMin, pairUnit(pairMin))} on a ${pairMin.symbol} coin)` : ""}. Until then its earnings wait on the stake and come back when you unstake. Unstake on the coin's page.`
         : null,
       historyNote: rows.length > HISTORY ? `${HISTORY} newest of ${F.int(rows.length)}` : null,
     };
-  }, [member, mine, active, board, rate, coins, pools, accounts, busy, status, claimRewards, ticks]);
+  }, [member, mine, active, lent, board, rate, coins, pools, accounts, busy, status, claimRewards, repay, ticks]);
 }

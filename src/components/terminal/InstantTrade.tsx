@@ -134,10 +134,11 @@ export type InstantTradeProps = {
   // the note. a `note` in the answer is shown instead of the usual "Bought with ..."
   onTrade?: (t: { mint: string; side: "buy" | "sell"; amount: number; unit: "SOL" | "TOKEN"; preset: string; settings: PresetSide; pct?: number; progress?: (text: string) => void }) => Promise<{ signature?: string; note?: string } | void>;
   holdingSol?: number; // what the holding sells for now (default holding * price)
-  // tokens sitting in stakes (a sell can't touch those) and what the rest sells for in SOL
+  // tokens sitting in stakes or locked in loans (a sell can't touch those) and what the rest sells for in SOL
   staked?: number;
+  locked?: number;
   freeSol?: number;
-  allStaked?: boolean; // staked, and what's left is too little to cover a sell's relay fee
+  allStaked?: boolean; // staked or locked, and what's left is too little to cover a sell's relay fee
   offText: string; // why trading is off while there's no onTrade
   tradeFee?: string; // only set while a trade costs more than usual
   feeBps?: number; // a sell's fee right now. "Sell init." sells enough to get back what went in after it
@@ -223,9 +224,10 @@ export function InstantTradePanel(props: InstantTradeProps) {
 
   const preset = presets[p.preset] ?? PRESETS.P1;
   const pos = props.position ?? null;
-  const staked = props.staked ?? 0;
+  const staked = props.staked ?? 0, locked = props.locked ?? 0;
   // what a sell can take
-  const holding = Math.max(0, (pos?.tokens ?? 0) - staked);
+  const holding = Math.max(0, (pos?.tokens ?? 0) - staked - locked);
+  const parked = [staked > 0 && "staked", locked > 0 && "locked"].filter(Boolean).join(" and ");
   const freeSol = props.freeSol ?? holding * props.priceSol;
   // why a button is off, null if it isn't
   const reason = (side: "buy" | "sell", amountSol?: number) =>
@@ -234,7 +236,7 @@ export function InstantTradePanel(props: InstantTradeProps) {
       : side === "buy" && amountSol != null && amountSol > props.keyBalance
         ? `Not enough SOL in your ring (${fine(props.keyBalance)} SOL)`
         : side === "sell" && props.allStaked
-          ? `Your ${props.tk} is staked: unstake it to sell`
+          ? staked > 0 ? `Your ${props.tk} is staked: unstake it to sell` : `Your ${props.tk} is locked in a loan: pay it back to sell`
           : side === "sell" && holding <= 0
             ? `You hold no ${props.tk}`
             : null;
@@ -269,7 +271,7 @@ export function InstantTradePanel(props: InstantTradeProps) {
     const net = props.priceSol * (1 - Math.min(9_900, props.feeBps ?? 0) / 10_000);
     if (reason("sell") || !pos || !(net > 0)) return;
     const want = Math.max(0, pos.boughtSol - pos.soldSol) / net, back = Math.min(holding, want);
-    if (back > 0) void go("sell", back, "TOKEN", staked > 0 && back < want ? `all the ${props.tk} not staked` : "the initial");
+    if (back > 0) void go("sell", back, "TOKEN", parked && back < want ? `all the ${props.tk} not ${parked}` : "the initial");
   };
 
   // hotkeys, when on. not while typing, and not while a modal is open over the page
@@ -426,10 +428,10 @@ export function InstantTradePanel(props: InstantTradeProps) {
             <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 2 }}>
               <span style={{ fontWeight: 500 }}>Sell</span>
               <span style={{ color: "var(--grey)", fontSize: 12 }}>%</span>
-              {staked > 0 ? (
-                <span style={{ flex: 1, minWidth: 0, textAlign: "right", color: "var(--grey)", fontSize: 12, ...mono }} title={`Your ${props.tk}: ${whole(holding)} to sell, ${whole(staked)} staked. Staked coins can't be sold until you unstake them.`}>
+              {parked ? (
+                <span style={{ flex: 1, minWidth: 0, textAlign: "right", color: "var(--grey)", fontSize: 12, ...mono }} title={`Your ${props.tk}: ${whole(holding)} to sell${staked > 0 ? `, ${whole(staked)} staked` : ""}${locked > 0 ? `, ${whole(locked)} locked in loans` : ""}. ${!locked ? "Staked coins can't be sold until you unstake them." : staked > 0 ? "Those can't be sold until you unstake them or pay the loans back." : "Locked coins can't be sold until you pay their loan back."}`}>
                   <span style={{ whiteSpace: "nowrap" }}>{whole(holding)} {props.tk} · {fine(freeSol)} ·</span>{" "}
-                  <span style={{ whiteSpace: "nowrap" }}>{F.compact(staked)} staked</span>
+                  <span style={{ whiteSpace: "nowrap" }}>{[staked > 0 && `${F.compact(staked)} staked`, locked > 0 && `${F.compact(locked)} locked`].filter(Boolean).join(" · ")}</span>
                 </span>
               ) : (
                 <span style={{ marginLeft: "auto", color: "var(--grey)", fontSize: 12, ...mono }} title={tokUsd == null ? `Your ${props.tk}: tokens, what they sell for in SOL` : `Your ${props.tk}: tokens, dollars, SOL`}>
@@ -450,7 +452,7 @@ export function InstantTradePanel(props: InstantTradeProps) {
       {/* footer: bought, sold, holding, profit */}
       <div style={{ flex: "none", display: "flex", borderTop: "1px solid var(--rule)", ...mono, fontSize: tight ? 11 : 12 }}>
         {sums.map(([k, v, c], i) => (
-          <span key={k} title={k === "Holding" ? `Holding (SOL): what it sells for now${staked > 0 ? ", staked coins included" : ""}` : `${k} (SOL), over all your trades of the coin`} style={{ flex: "1 1 auto", display: "flex", alignItems: "center", justifyContent: "center", gap: tight ? 2 : 4, height: 32, padding: tight ? "0 3px" : "0 6px", color: c, borderLeft: i ? "1px solid var(--rule)" : 0, whiteSpace: "nowrap", overflow: "hidden" }}>{tight && i === 3 ? null : I.sol()}{v}</span>
+          <span key={k} title={k === "Holding" ? `Holding (SOL): what it sells for now${parked ? `, ${parked} coins included` : ""}` : `${k} (SOL), over all your trades of the coin`} style={{ flex: "1 1 auto", display: "flex", alignItems: "center", justifyContent: "center", gap: tight ? 2 : 4, height: 32, padding: tight ? "0 3px" : "0 6px", color: c, borderLeft: i ? "1px solid var(--rule)" : 0, whiteSpace: "nowrap", overflow: "hidden" }}>{tight && i === 3 ? null : I.sol()}{v}</span>
         ))}
       </div>
     </div>,

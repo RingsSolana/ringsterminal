@@ -23,7 +23,7 @@ input[class^="df-"]::-webkit-search-cancel-button{-webkit-appearance:none}
 .df-chip{position:relative;z-index:2;flex:none;width:max-content;height:16px;display:flex;align-items:center;gap:4px;padding:0 5px 0 4px;border-radius:2px;color:var(--bone);font-size:10px;line-height:1;white-space:nowrap;cursor:pointer}
 .df-chip[data-to="holders"]{background:var(--up-tint)}.df-chip[data-to="creator"]{background:var(--rule)}.df-chip>svg[data-mark]{width:12px;height:12px}
 .df-chip[data-to="redirect"],.df-chip[data-to="wallet"],.df-chip[data-to="github"],.df-chip[data-to="x"]{background:var(--rule)}
-.df-chip[data-to="floor"]{background:rgba(138,180,248,.12)}
+.df-chip[data-to="floor"],.df-chip[data-to="loans"]{background:rgba(138,180,248,.12)}
 @media (prefers-reduced-motion:reduce){[class^="df-"]{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
 
 /* hover / active / focus styles from style-hover, style-active, style-focus */

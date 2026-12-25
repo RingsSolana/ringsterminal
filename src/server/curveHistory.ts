@@ -26,7 +26,10 @@ const DAY = 86_400_000;
 const NAMED_AT = 5;
 const LEFT_AT = 30;
 
-export type BoardRecord = Pick<HistoryRecord, "sig" | "slot" | "created" | "opening" | "rewards" | "paired" | "trade" | "swapped" | "bonded" | "boosts" | "closed" | "handIn">;
+export type BoardRecord = Pick<
+  HistoryRecord,
+  "sig" | "slot" | "created" | "opening" | "rewards" | "paired" | "trade" | "swapped" | "bonded" | "boosts" | "closed" | "handIn" | "borrowed" | "repaid"
+>;
 // listed, not read yet. `at`: when it's next due
 type Wait = { slot: number; tries: number; at: number };
 // a tx the chain lists in `slot` is known not to have run the curve
@@ -79,7 +82,9 @@ async function* linesOf(file: string) {
 
 const hasNothing = (r: HistoryRecord) =>
   !r.calls.length &&
-  ![r.created, r.opening, r.rewards, r.paired, r.trade, r.swapped, r.bonded, r.boosts, r.closed, r.stake, r.payouts, r.refilled, r.unstake, r.claim, r.handIn].some(Boolean);
+  ![
+    r.created, r.opening, r.rewards, r.paired, r.trade, r.swapped, r.bonded, r.boosts, r.closed, r.stake, r.payouts, r.refilled, r.unstake, r.claim, r.handIn, r.borrowed, r.repaid,
+  ].some(Boolean);
 
 export async function openLog(dir: string, network: string): Promise<CurveLog> {
   const whole = join(dir, `history-${network}.jsonl`);
@@ -127,8 +132,10 @@ export async function openLog(dir: string, network: string): Promise<CurveLog> {
 
 function add(log: CurveLog, r: HistoryRecord) {
   log.known.add(r.sig);
-  const { sig, slot, created, opening, rewards, paired, trade, swapped, bonded, boosts, closed, handIn } = r;
-  if (created || trade || bonded || boosts || closed || handIn) log.board.push({ sig, slot, created, opening, rewards, paired, trade, swapped, bonded, boosts, closed, handIn });
+  const { sig, slot, created, opening, rewards, paired, trade, swapped, bonded, boosts, closed, handIn, borrowed, repaid } = r;
+  if (created || trade || bonded || boosts || closed || handIn || borrowed || repaid) {
+    log.board.push({ sig, slot, created, opening, rewards, paired, trade, swapped, bonded, boosts, closed, handIn, borrowed, repaid });
+  }
   const served = ring.pageRecord(r);
   if (served) log.lines.push(JSON.stringify(served));
 }

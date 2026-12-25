@@ -434,7 +434,7 @@ export function useCurveRing() {
         amount:
           // a hand in is a share of the floor: small, so six places
           a.kind === "handIn" && a.sol ? unitText(a.sol, unitOfCoin(a.mint))
-          : a.kind === "sell" || a.kind === "handIn" || a.kind === "stake" || a.kind === "unstake" ? `${F.amount(Number(a.amount) / 1e6, 2)} tokens`
+          : ["sell", "handIn", "stake", "unstake", "borrow", "repay"].includes(a.kind) ? `${F.amount(Number(a.amount) / 1e6, 2)} tokens`
           // an exit of a pair coin names its mint, a claim names the coin
           : a.kind === "exit" && a.mint && PAIRS.has(a.mint) ? unitText(a.amount, pairUnit(PAIRS.get(a.mint)!), 4)
           : a.kind === "claim" ? unitText(a.amount, unitOfCoin(a.mint), 4)

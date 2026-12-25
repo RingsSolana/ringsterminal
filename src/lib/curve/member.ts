@@ -9,7 +9,8 @@ import * as ring from "@/lib/curve/ring.mjs";
 import * as pairs from "@/lib/curve/pairs.mjs";
 import type { Pool } from "@/lib/curve/pairs.mjs";
 import type {
-  BuyPiece, BuyProof, Curve, ExitPiece, Floor, HandedInEvent, HandInPiece, HistoryRecord, Ix, Note, Opening, Part, Payment, Ready, Reserves, RewardsTo, RingCreator, RingMade, RingStake, Route, SellPiece, SellProof, StakeAccount, StakePiece, StakePlan,
+  BorrowPiece, BuyPiece, BuyProof, Curve, ExitPiece, Floor, HandedInEvent, HandInPiece, HistoryRecord, Ix, LoanPlan, Note, Opening, Part, Payment, Ready, Reserves, RewardsTo, RingCreator, RingLoan, RingMade, RingStake, Route, SellPiece, SellProof, StakeAccount,
+  StakePiece, StakePlan,
 } from "@/lib/curve/ring.mjs";
 import { b64 } from "@/core/codec";
 import { privateTransfer, ringsClient, type SprClient } from "@/core/chain";
@@ -284,14 +285,25 @@ export async function readPairPool(client: SprClient, pairMint: Address): Promis
   return pairs.readPool(client.solanaRpc, pair);
 }
 
-// floor + token supply in one read so they match
-export async function readFloor(client: SprClient, mint: Address): Promise<Floor> {
+// a coin's rewards + token supply in one read so they match
+async function readPot(client: SprClient, mint: Address) {
   const c = await ring.curveAccounts(mint);
   const [curve, token] = (await client.solanaRpc.getMultipleAccounts([c.curve, mint], { encoding: "base64", commitment: "processed" }).send()).value;
   if (!curve || !token) throw new Error("No curve for this coin.");
-  const rewards = ring.readCurve(Buffer.from(curve.data[0], "base64")).rewards;
+  return { rewards: ring.readCurve(Buffer.from(curve.data[0], "base64")).rewards, supply: Buffer.from(token.data[0], "base64").readBigUInt64LE(36) };
+}
+
+export async function readFloor(client: SprClient, mint: Address): Promise<Floor> {
+  const { rewards, supply } = await readPot(client, mint);
   if (rewards?.kind !== ring.FLOOR) throw new CurveError("This coin has no floor to hand coins in to.", 400, {});
-  return { held: rewards.held, supply: Buffer.from(token.data[0], "base64").readBigUInt64LE(36) };
+  return { held: rewards.held, supply };
+}
+
+// a loans coin's pot and what's lent out of it, what quoteLoan takes
+export async function readLoans(client: SprClient, mint: Address) {
+  const { rewards, supply } = await readPot(client, mint);
+  if (rewards?.kind !== ring.LOANS) throw new CurveError("This coin has no loans.", 400, {});
+  return { held: rewards.held, paid: rewards.paid, supply };
 }
 
 // a landed tx's logs from this browser's node, for when the relayer's didn't have them. null after ms
@@ -329,8 +341,9 @@ function sameTrade(a: readonly string[], b: readonly string[]) {
   return !!x && !!y && x.sol === y.sol && x.tokens === y.tokens && x.relayFee === y.relayFee;
 }
 
-// made: the notes it gave the ring, once booked. extra: sent to the relay along with the ix
-type Piece = { ix: Ix; pay: ring.Payment; made?: Note[]; extra?: Record<string, unknown> };
+// made: the notes it gave the ring, once booked. extra: sent to the relay along with the ix. seed: a key that signs it
+// too, a loan's
+type Piece = { ix: Ix; pay: ring.Payment; made?: Note[]; extra?: Record<string, unknown>; seed?: Uint8Array };
 
 // tokens and SOL at the curve itself, ie before its 1%
 const atCurve = (ev: { buy: boolean; sol: bigint; fee: bigint; tokens: bigint }) => ({ tokens: ev.tokens.toString(), curveSol: (ev.buy ? ev.sol - ev.fee : ev.sol + ev.fee).toString() });
@@ -384,7 +397,8 @@ export type PiecesResult = {
 // sol: what a trade cost the ring or brought in, relay fee counted. tokens/curveSol, when the trade's log was read:
 // what changed hands at the curve, without the 1%
 export type Activity = {
-  at: number; kind: "entry" | "topUp" | "exit" | "buy" | "sell" | "handIn" | "create" | "stake" | "unstake" | "claim"; text: string; amount: string; sig: string | null; mint?: string;
+  at: number; kind: "entry" | "topUp" | "exit" | "buy" | "sell" | "handIn" | "create" | "stake" | "unstake" | "claim" | "borrow" | "repay"; text: string; amount: string;
+  sig: string | null; mint?: string;
   sol?: string; tokens?: string; curveSol?: string;
 };
 
@@ -894,7 +908,7 @@ export class MemberRing {
   ): Promise<PiecesResult> {
     const out: PiecesResult = { landed: [], refused: [], unknown: [] };
     const attempt = (q: P) =>
-      relay(q.ix, { extra: q.extra }).then(
+      (q.seed ? relaySigned(this.client, this.cfg, q.ix, q.seed, q.extra) : relay(q.ix, { extra: q.extra })).then(
         (l) => ({ l, error: undefined }),
         (e) => ({ l: undefined, error: e instanceof CurveError ? e : new CurveError((e as Error).message, 0, {}) }),
       );
@@ -1175,8 +1189,8 @@ export class MemberRing {
     return Promise.race([this.moving, pause(10_000)]);
   }
 
-  private onePaymentCovers(lamports: bigint) {
-    return this.w.holdings(SOL_MINT).some((h) => h.total >= lamports);
+  private onePaymentCovers(amount: bigint, asset: Address = SOL_MINT) {
+    return this.w.holdings(asset).some((h) => h.total >= amount);
   }
 
   // Runs go(amount), then once more for pieces refused b/c this ring spent their notes in another tab or on another
@@ -1599,29 +1613,56 @@ export class MemberRing {
     return this.trade(async () => {
       this.assertCanPay(mint, tokens);
       const c = await ring.curveAccounts(mint);
-      const count = tokens === this.w.balance(mint) ? this.w.stakesFor(mint) : 1;
-      const out: PiecesResult = { landed: [], refused: [], unknown: [] };
-      for (let n = 0, amount = tokens; ; n++) {
-        const report = (u: PieceUpdate) => onPiece?.({ ...u, n });
-        const res = await this.stakeOnce(c, mint, amount, text, report).catch((e): PiecesResult => {
-          if (!n) throw e;
-          const error = unproved(e);
-          report({ n, state: "refused", error });
-          return { landed: [], refused: [{ n, error, amount, notes: [] }], unknown: [] };
-        });
-        out.landed.push(...res.landed.map((x) => ({ ...x, n })));
-        out.refused.push(...res.refused.map((x) => ({ ...x, n })));
-        out.unknown.push(...res.unknown.map((x) => ({ ...x, n })));
-        if (n + 1 >= count || !res.landed.length) return out;
-        amount = this.w.balance(mint);
-      }
+      return this.parkAll(mint, tokens, this.w.stakesFor(mint), (amount, report) => this.stakeOnce(c, mint, amount, text, report), onPiece);
     });
   }
 
-  // One stake, with the records its hourly payouts go to. The ring's SOL opens it: an exit to the stake's address goes
-  // out first while the payment is proved (its rent and the refill reserve, both back when it ends, plus both sends'
-  // fees). That exit's updates come with step "sol".
-  private async stakeOnce(c: Awaited<ReturnType<typeof ring.curveAccounts>>, mint: Address, tokens: bigint, text: string, onPiece?: (u: PieceUpdate) => void): Promise<PiecesResult> {
+  // once() on tokens of mint, and if that was all of it on what's left after, until `sets` went or one didn't land
+  private async parkAll(mint: Address, tokens: bigint, sets: number, once: (amount: bigint, onPiece: (u: PieceUpdate) => void) => Promise<PiecesResult>, onPiece?: (u: PieceUpdate) => void) {
+    const count = tokens === this.w.balance(mint) ? sets : 1;
+    const out: PiecesResult = { landed: [], refused: [], unknown: [] };
+    for (let n = 0, amount = tokens; ; n++) {
+      const report = (u: PieceUpdate) => onPiece?.({ ...u, n });
+      const res = await once(amount, report).catch((e): PiecesResult => {
+        if (!n) throw e;
+        const error = unproved(e);
+        report({ n, state: "refused", error });
+        return { landed: [], refused: [{ n, error, amount, notes: [] }], unknown: [] };
+      });
+      out.landed.push(...res.landed.map((x) => ({ ...x, n })));
+      out.refused.push(...res.refused.map((x) => ({ ...x, n })));
+      out.unknown.push(...res.unknown.map((x) => ({ ...x, n })));
+      if (n + 1 >= count || !res.landed.length) return out;
+      amount = this.w.balance(mint);
+    }
+  }
+
+  // one stake, its payout records go to the relay with it (parkOnce)
+  private stakeOnce(c: Curve, mint: Address, tokens: bigint, text: string, onPiece?: (u: PieceUpdate) => void): Promise<PiecesResult> {
+    const piece = (plan: StakePlan) =>
+      this.w.stakePiece({ c, plan, relayer: this.cfg.relayer }).then((q: StakePiece & Piece) => {
+        q.extra = { records: q.pay.terms!.records!.map((r) => b64(r)) };
+        return q;
+      });
+    const booking: Booking<StakePiece & Piece> = {
+      landed: (q) => void this.w.staked(q, { sig: "", slot: 0 }, mint),
+      noteOf: (q, sig) => ({ kind: "stake", text, amount: q.tokens.toString(), sig, mint }),
+      logs: false,
+    };
+    return this.parkOnce("stake", tokens, () => this.w.stakePlan({ c, amount: tokens }), piece, booking, onPiece);
+  }
+
+  // One stake or loan. The ring's SOL opens its acct: an exit to its address goes out first while the payment is proved
+  // (the rent and a stake's refill reserve, back when it ends, plus the sends' fees). That exit's updates come with
+  // step "sol".
+  private async parkOnce<P extends Piece & { tokens: bigint }>(
+    what: "stake" | "loan",
+    tokens: bigint,
+    planned: () => Promise<StakePlan>,
+    piece: (plan: StakePlan) => Promise<P>,
+    booking: Booking<P>,
+    onPiece?: (u: PieceUpdate) => void,
+  ): Promise<PiecesResult> {
     onPiece?.({ n: 0, state: "proving" });
     const refuse = (error: CurveError): PiecesResult => {
       onPiece?.({ n: 0, state: "refused", error });
@@ -1629,48 +1670,38 @@ export class MemberRing {
     };
     let plan: StakePlan;
     try {
-      plan = await this.w.stakePlan({ c, amount: tokens });
+      plan = await planned();
     } catch (e) {
       return refuse(unproved(e));
     }
-    const prove = () =>
-      this.w.stakePiece({ c, plan, relayer: this.cfg.relayer }).then((q: StakePiece & Piece) => {
-        q.extra = { records: q.pay.terms!.records!.map((r) => b64(r)) };
-        return q;
-      });
+    const prove = () => piece(plan);
     const proving = prove();
     proving.catch(() => {});
     if (plan.short > 0n) {
-      const sent = await this.stakeSol(plan, onPiece);
+      const sent = await this.parkSol(plan, what, onPiece);
       if (!sent.landed.length) {
         return { landed: [], refused: sent.refused.map((f) => ({ ...f, amount: tokens, notes: [] })), unknown: sent.unknown.map((u) => ({ ...u, amount: tokens })) };
       }
     }
-    let p: StakePiece & Piece;
+    let p: P;
     try {
       p = await proving;
     } catch (e) {
       return refuse(unproved(e));
     }
     // proved while its SOL went out, so proved once more if that left it behind
-    return this.send<StakePiece & Piece>(
-      [{ amount: p.tokens, notes: p.pay.spends, ready: Promise.resolve(p), again: prove }],
-      {
-        landed: (q) => void this.w.staked(q, { sig: "", slot: 0 }, mint),
-        noteOf: (q, sig) => ({ kind: "stake", text, amount: q.tokens.toString(), sig, mint }),
-        logs: false,
-      },
-      onPiece,
-    );
+    return this.send<P>([{ amount: p.tokens, notes: p.pay.spends, ready: Promise.resolve(p), again: prove }], booking, onPiece);
   }
 
-  // sends what the stake's address still lacks (plan.short) there in one exit, relay fee on top
-  private async stakeSol(plan: StakePlan, onPiece?: (u: PieceUpdate) => void): Promise<PiecesResult> {
+  // sends what a stake's or loan's address still lacks (plan.short) there in one exit, relay fee on top
+  private async parkSol(plan: StakePlan, what: "stake" | "loan", onPiece?: (u: PieceUpdate) => void): Promise<PiecesResult> {
     const amount = plan.short + (await ring.relayCost(this.client));
     await this.waitForMoves();
     await this.catchUp().catch(() => {});
+    const stake = what === "stake";
     if (amount > this.held(SOL_MINT)) {
-      throw new CurveError(`Staking needs ${(Number(amount) / 1e9).toFixed(6)} SOL in your ring, most of it back when you unstake: add SOL first.`, 400, {});
+      const sol = (Number(amount) / 1e9).toFixed(6);
+      throw new CurveError(`${stake ? "Staking" : "A loan"} needs ${sol} SOL in your ring, most of it back when you ${stake ? "unstake" : "pay it back"}: add SOL first.`, 400, {});
     }
     await this.join(amount);
     this.assertCanPay(SOL_MINT, amount);
@@ -1678,7 +1709,7 @@ export class MemberRing {
     if (pieces.length !== 1) throw new CurveError("Your ring doesn't hold enough SOL for this.", 400, {});
     const booking: Booking<ExitPiece> = {
       landed: (p) => void this.w.exited(p),
-      noteOf: (p, sig) => ({ kind: "exit", text: "Into a stake, back when it ends", amount: p.amount.toString(), sig }),
+      noteOf: (p, sig) => ({ kind: "exit", text: stake ? "Into a stake, back when it ends" : "Into a loan, back when it's paid back", amount: p.amount.toString(), sig }),
       logs: false,
       exit: true,
     };
@@ -1734,6 +1765,80 @@ export class MemberRing {
       this.note({ kind: "claim", text, amount: (ev?.amount ?? held - relayFee).toString(), sig: l.sig, mint });
       this.notifyChange();
       return { sig: l.sig, sol: ev?.amount ?? null };
+    });
+  }
+
+  // open loans on mint, oldest first
+  loansOf(mint: Address): RingLoan[] {
+    return [...this.w.loans.values()].filter((l) => l.mint === mint && !l.ended).sort((a, b) => a.slot - b.slot);
+  }
+
+  // every loan, paid back ones too
+  loansAll(): RingLoan[] {
+    return [...this.w.loans.values()];
+  }
+
+  // what tokens of mint borrow now (in the pair coin on a pair coin), 0 while the pot is too small for them
+  async loanQuote(mint: Address, tokens: bigint): Promise<bigint> {
+    const pot = await readLoans(this.client, mint);
+    return ring.quoteLoan(pot, pot.supply, tokens);
+  }
+
+  // holds: parked at a loan's address until it's paid back. fees: its funding exit, the borrow and the repay, which its
+  // key signs too
+  async loanCost(): Promise<{ holds: bigint; fees: bigint }> {
+    const [rent, send] = await Promise.all([ring.loanRent(this.client), ring.relayCost(this.client)]);
+    return { holds: rent, fees: 3n * send + 2n * SIGNATURE_FEE };
+  }
+
+  // Borrows on about `tokens` of mint, a loans coin: they stay locked until it's paid back (repay) and what it lends
+  // comes into the ring, in the pair coin on a pair coin. A loan per payment, opened like a stake (parkAll, parkOnce).
+  // Nothing goes out for tokens that wouldn't borrow anything yet.
+  borrow(mint: Address, tokens: bigint, text: string, onPiece?: (u: PieceUpdate) => void): Promise<PiecesResult> {
+    return this.trade(async () => {
+      this.assertCanPay(mint, tokens);
+      const pairMint = await this.pairOf(mint);
+      const [c, pot] = await Promise.all([ring.curveAccounts(mint, pairMint ?? undefined), readLoans(this.client, mint)]);
+      const quote = (t: bigint) => ring.quoteLoan(pot, pot.supply, t);
+      const planned = async () => {
+        const plan = await this.w.loanPlan({ c, amount: tokens });
+        if (quote(plan.tokens) <= 0n) throw new CurveError("The pot is too small to lend on this few coins yet.", 400, {});
+        return plan;
+      };
+      const piece = (plan: LoanPlan): Promise<BorrowPiece & Piece> => this.w.borrowPiece({ c, plan, relayer: this.cfg.relayer, minOut: quote(plan.tokens) });
+      const booking: Booking<BorrowPiece & Piece> = {
+        landed: (q, logs) => this.w.borrowed(q, logs, pairMint ?? undefined).amount,
+        noteOf: (q, sig, got) => ({ kind: "borrow", text, amount: q.tokens.toString(), sig, mint, ...(got === undefined ? {} : { sol: got.toString() }) }),
+      };
+      const once = (amount: bigint, report: (u: PieceUpdate) => void) => this.parkOnce("loan", amount, planned, piece, booking, report);
+      return this.parkAll(mint, tokens, this.w.holdings(mint, true).length, once, onPiece);
+    });
+  }
+
+  // Pays loan `key` back: exactly what it lent goes into the coin's vault (the pair vault on a pair coin), its tokens
+  // come back into the ring with the SOL its acct holds, less the relay fee that SOL pays. Its key signs.
+  repay(key: Address, text: string): Promise<{ sig: string; tokens: bigint | null; sol: bigint | null }> {
+    return this.trade(async () => {
+      const loan = this.w.loans.get(key);
+      if (!loan || loan.ended) throw new CurveError("This loan is paid back already.", 400, {});
+      const pairMint = await this.pairOf(loan.mint);
+      const asset = pairMint ?? SOL_MINT;
+      await this.waitForMoves();
+      await this.catchUp().catch(() => {});
+      if (!pairMint) await this.join(loan.owed);
+      this.assertCanPay(asset, loan.owed);
+      if (!this.onePaymentCovers(loan.owed, asset)) throw new CurveError("Your ring can't pay this back in one payment yet.", 400, {});
+      const [c, cost] = await Promise.all([ring.curveAccounts(loan.mint, pairMint ?? undefined), ring.relayCost(this.client)]);
+      const pay = await this.w.repayment(c, loan, this.cfg.relayer);
+      const ix = await this.w.repayIx(c, loan, pay, { relayer: this.cfg.relayer, relayFee: cost + SIGNATURE_FEE });
+      const l = await relaySigned(this.client, this.cfg, ix, this.w.seedOf(loan));
+      const logs = l.logs ?? (await landedLogs(this.client, l.sig));
+      const ev = logs ? ring.repaidEvent(logs) : undefined;
+      const made = ev ? this.w.repaid(loan, pay, ev, l.sig) : this.w.settle(pay.spends, pay.rest);
+      this.tell(l.sig, l.slot, pay.spends, made);
+      this.note({ kind: "repay", text, amount: loan.tokens.toString(), sig: l.sig, mint: loan.mint, sol: loan.owed.toString() });
+      this.notifyChange();
+      return { sig: l.sig, tokens: ev?.tokens ?? null, sol: ev?.back ?? null };
     });
   }
 

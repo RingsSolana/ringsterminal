@@ -30,8 +30,8 @@ class Component extends DCLogic {
       faucet: { left: '20.74 SOL', label: 'Get 0.1 SOL', note: '0.1 SOL to your wallet, once a day. Then add it to your ring below.', tone: 'grey', href: null, busy: false, quiet: false },
       activity: [
         { time: day('20:38'), ago: '2m ago', kind: 'buy', text: 'Bought $oCHRE', amount: '0.3 SOL', href: tx('5kQ2') }, { time: day('20:24'), ago: '16m ago', kind: 'sell', text: 'Sold $BRINE', amount: '1,204,880 tokens', href: tx('2mXa') },
-        { time: day('20:06'), ago: '34m ago', kind: 'stake', text: 'Staked $FERN', amount: '90,200,000 tokens', href: tx('7cNd') }, { time: day('19:12'), ago: '1h ago', kind: 'claim', text: 'Creator rewards of $CRTR', amount: '0.12 SOL', href: tx('3hT9') }, { time: day('18:52'), ago: '2h ago', kind: 'handIn', text: 'Handed in $FLR', amount: '0.000539 SOL', href: tx('8fLr') },
-        { time: day('18:40'), ago: '2h ago', kind: 'create', text: 'Wren (WREN)', amount: '0.0214 SOL', href: tx('9vBe') }, { time: day('18:31'), ago: '2h ago', kind: 'exit', text: 'Took 1 SOL out', amount: '1 SOL', href: tx('1rFw') },
+        { time: day('20:06'), ago: '34m ago', kind: 'stake', text: 'Staked $FERN', amount: '90,200,000 tokens', href: tx('7cNd') }, { time: day('19:30'), ago: '1h ago', kind: 'borrow', text: 'Loan on $KEEL, 125,000,000 tokens locked', amount: '0.000256 SOL', href: tx('4bRw') }, { time: day('19:12'), ago: '1h ago', kind: 'claim', text: 'Creator rewards of $CRTR', amount: '0.12 SOL', href: tx('3hT9') }, { time: day('18:52'), ago: '2h ago', kind: 'handIn', text: 'Handed in $FLR', amount: '0.000539 SOL', href: tx('8fLr') },
+        { time: day('18:44'), ago: '2h ago', kind: 'repay', text: 'Paid back a $KEEL loan, 40,000,000 tokens unlocked', amount: '0.000082 SOL', href: tx('2pBk') }, { time: day('18:40'), ago: '2h ago', kind: 'create', text: 'Wren (WREN)', amount: '0.0214 SOL', href: tx('9vBe') }, { time: day('18:31'), ago: '2h ago', kind: 'exit', text: 'Took 1 SOL out', amount: '1 SOL', href: tx('1rFw') },
         { time: day('17:55'), ago: '3h ago', kind: 'topUp', text: 'Added 2.5 SOL through the Rings balance', amount: '2.5 SOL', href: tx('6sKq') }
       ],
       ringRewards: {
@@ -49,13 +49,15 @@ class Component extends DCLogic {
           { key: 'h1', time: day('20:40'), ago: '1m ago', kind: 'payout', tk: '$FERN', text: 'Payout to your $FERN stake', amount: '0.0139 SOL', href: tx('4pLr') }, { key: 'h2', time: day('20:40'), ago: '1m ago', kind: 'payout', tk: '$GLINT', text: 'Payout to your $GLINT stake', amount: '0.0038 SOL', href: tx('8dPa') },
           { key: 'h3', time: day('19:12'), ago: '1h ago', kind: 'claim', tk: '$CRTR', text: "Claimed $CRTR's creator rewards", amount: '0.12 SOL', href: tx('3hT9') }
         ],
+        loans: [{ key: 'l1', tk: '$KEEL', name: 'Keel', img: null, mono: 'KE', href: '/token/KEELq4Vn8XzBe3cR5fU7wMgH2kLmD9wCpW6JtYu1dRb', tokens: '125,000,000 $KEEL locked', owed: '0.000256 SOL', opened: '1h ago', busy: false, canRepay: true, repayLabel: 'Pay back' }],
+        loansNote: 'Pay back what you borrowed, the same amount, to unlock the coins. No deadline and no interest.',
         historyNote: null, status: null
       },
       network: 'devnet', walletState: 'connected', wallet: '7xKX…gAsU', walletOptions: [{ name: 'Phantom', icon: '', installed: true, url: 'https://phantom.app' }, { name: 'Solflare', icon: '', installed: true, url: 'https://solflare.com' }, { name: 'Backpack', icon: '', installed: false, url: 'https://backpack.app' }],
       showTestWallet: true, walletError: null, boardHref: '/', ringHref: '/ring', createUrl: '/launch/create', launchUrl: '/launch', homeUrl: 'https://rings.run', site: 'terminal', curveUrl: 'https://curve.rings.run', terminalUrl: 'https://terminal.rings.run'
     };
   })();
-  static KINDS = { entry: ['Added', 'var(--bone)'], topUp: ['Top-up', 'var(--bone)'], exit: ['Took out', 'var(--open)'], buy: ['Buy', 'var(--up)'], sell: ['Sell', 'var(--down)'], create: ['Made a coin', 'var(--ember-hover)'], stake: ['Staked', 'var(--bone)'], unstake: ['Unstaked', 'var(--bone)'], claim: ['Claimed', 'var(--up)'], handIn: ['Handed in', '#8AB4F8'] };
+  static KINDS = { entry: ['Added', 'var(--bone)'], topUp: ['Top-up', 'var(--bone)'], exit: ['Took out', 'var(--open)'], buy: ['Buy', 'var(--up)'], sell: ['Sell', 'var(--down)'], create: ['Made a coin', 'var(--ember-hover)'], stake: ['Staked', 'var(--bone)'], unstake: ['Unstaked', 'var(--bone)'], claim: ['Claimed', 'var(--up)'], handIn: ['Handed in', '#8AB4F8'], borrow: ['Borrowed', 'var(--up)'], repay: ['Paid back', 'var(--bone)'] };
   v(k) { const x = this.props[k]; return x === undefined ? Component.DEF[k] : x; }
   call(k, ...a) { const f = this.props[k]; if (typeof f === 'function') f(...a); }
   static num(s) { const n = parseFloat(String(s == null ? '' : s).replace(/,/g, '').replace(/[^\d.]/g, '')); return isFinite(n) ? n : NaN; }

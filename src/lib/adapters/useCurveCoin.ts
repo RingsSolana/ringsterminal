@@ -262,12 +262,14 @@ export function useCurveCoin(mintText: string) {
     [mint, readCurve, touch, load],
   );
 
-  // staked: the ring's tokens sitting in its stakes, still its own as far as P&L goes
+  // staked: the ring's tokens sitting in its stakes, locked: in its open loans. both still its own as far as P&L goes
   const balance = useMemo(() => {
     void version;
-    if (!member || !mint) return { sol: 0n, tokens: 0n, staked: 0n };
-    const staked = ringState === "open" ? member.rewardsOf(mint).stakes.reduce((a, s) => a + s.tokens, 0n) : 0n;
-    return { sol: member.sol(), tokens: member.held(mint), staked };
+    if (!member || !mint) return { sol: 0n, tokens: 0n, staked: 0n, locked: 0n };
+    const open = ringState === "open";
+    const staked = open ? member.rewardsOf(mint).stakes.reduce((a, s) => a + s.tokens, 0n) : 0n;
+    const locked = open ? member.loansOf(mint).reduce((a, l) => a + l.tokens, 0n) : 0n;
+    return { sol: member.sol(), tokens: member.held(mint), staked, locked };
   }, [member, mint, version, ringState]);
   // read along with the balance, not per landed piece: a half done trade would read as a loss
   const own = useMemo(() => {
@@ -504,7 +506,8 @@ export function useCurveCoin(mintText: string) {
           ...(c.meta.telegram ? [{ label: "Telegram", href: c.meta.telegram }] : []),
         ]
       : [];
-    const tokens = Number(balance.tokens + balance.staked) / TOKEN;
+    const parked = balance.staked + balance.locked;
+    const tokens = Number(balance.tokens + parked) / TOKEN;
     const { sec: barSec, bars } = served ?? { sec, bars: candles([...trades].reverse(), sec, c?.startCap ?? "0", Infinity, unit.decimals) };
     const avg = averages(own, Number(supply), unit.decimals);
     const inCap = (v: number) => (unit.usd ? F.usd(v * unit.usd) : `${F.compact(v)} SOL`);
@@ -513,7 +516,7 @@ export function useCurveCoin(mintText: string) {
       const got = curve && n > 0n ? sellsFor(curve, n) : 0n;
       return !pairMint ? got : pool && got > 0n ? pairs.quotePool(pool, pairMint, got) : 0n;
     };
-    const tokensValue = worth(balance.tokens + balance.staked), freeValue = worth(balance.tokens);
+    const tokensValue = worth(balance.tokens + parked), freeValue = worth(balance.tokens);
     const position = member && ringState === "open" ? positionOf(own, tokens, pool && pairMint ? (v) => pairs.inSol(pool, pairMint, v) : undefined) : null;
     const holdingSol = solOf(tokensValue);
     // SOL a token: a pair coin's price at what its pool gives for the pair coin now
@@ -622,9 +625,10 @@ export function useCurveCoin(mintText: string) {
         holdingSol,
         position,
         staked: Number(balance.staked) / TOKEN,
+        locked: Number(balance.locked) / TOKEN,
         freeSol: solOf(freeValue),
-        // what's left outside the stakes can be too little for a sell's relay fee
-        allStaked: !!curve && balance.staked > 0n && freeValue <= relayFee,
+        // what's left outside the stakes and loans can be too little for a sell's relay fee
+        allStaked: !!curve && parked > 0n && freeValue <= relayFee,
         onTrade: member && mint && ringState === "open" ? instant : undefined,
         offText: ringState === "opening" ? "Your ring is opening" : "Open your ring to trade",
       },

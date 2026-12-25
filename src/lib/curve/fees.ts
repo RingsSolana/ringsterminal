@@ -4,18 +4,17 @@ import { feeText } from "@/lib/curve/opening";
 import { redirectWords, type Redirect } from "@/lib/curve/redirect";
 
 // the kind byte the curve stores -> RewardsTo
-export const rewardsTo = (kind: number | null | undefined): ring.RewardsTo | null =>
-  kind === ring.HOLDERS ? "holders" : kind === ring.CREATOR ? "creator" : kind === ring.FLOOR ? "floor" : null;
+const TO: [ring.RewardsKind, ring.RewardsTo][] = [[ring.HOLDERS, "holders"], [ring.CREATOR, "creator"], [ring.FLOOR, "floor"], [ring.LOANS, "loans"]];
+export const rewardsTo = (kind: number | null | undefined): ring.RewardsTo | null => TO.find(([k]) => k === kind)?.[1] ?? null;
 // and back, for a coin that's being made
-export const kindOf = (to: ring.RewardsTo | null) =>
-  to === "holders" ? ring.HOLDERS : to === "creator" ? ring.CREATOR : to === "floor" ? ring.FLOOR : null;
+export const kindOf = (to: ring.RewardsTo | null) => TO.find(([, t]) => t === to)?.[0] ?? null;
 
 // where a creator coin sends its part instead: the account, or plain words while none is picked yet
 type Instead = Redirect | string | null | undefined;
 const insteadWords = (r: Instead) => (typeof r === "string" ? r : r ? redirectWords(r) : null);
 
 const partTo = (to: ring.RewardsTo, redirect?: Instead) =>
-  to === "holders" ? "its stakers" : to === "floor" ? "its floor" : (insteadWords(redirect) ?? "its creator");
+  to === "holders" ? "its stakers" : to === "floor" ? "its floor" : to === "loans" ? "its loan pot" : (insteadWords(redirect) ?? "its creator");
 
 // an opening fee's extra goes where the coin's part goes. coins without rewards send it all to Rings
 export const openingTo = (to: ring.RewardsTo | null, redirect?: Instead) => (to ? partTo(to, redirect) : "Rings");

@@ -65,7 +65,7 @@ const rewardsOf = ({ rewards, redirect, feeBps }: ApiCoin, bps: number) => {
   if (!rewards) return null;
   const part = feeText(Math.max(bps, feeBps) - ring.FEE_BPS);
   if (rewards === "holders") return { kind: "stakers", part, name: "stakers", avatar: null };
-  if (rewards === "floor") return { kind: "floor", part, name: "its floor", avatar: null };
+  if (rewards === "floor" || rewards === "loans") return { kind: rewards, part, name: rewards === "floor" ? "its floor" : "its loan pot", avatar: null };
   return redirect ? { kind: redirect.kind, part, name: redirectName(redirect), avatar: redirect.avatar } : { kind: "creator", part, name: "creator", avatar: null };
 };
 // closest to its pool, a tie goes to whichever traded last
@@ -101,6 +101,7 @@ export function useCurveBoard() {
         opening: bps > c.feeBps ? { now: feeText(bps), own: feeText(c.feeBps) } : null,
         rewards: rewardsOf(c, bps),
         floor: c.floor ? `Floor ${unitShort(c.floor.held, unitOf(c.pair, null))}` : null,
+        pot: c.loans ? `Pot ${unitShort(c.loans.pot, unitOf(c.pair, null))}` : null,
       };
     };
     const first = nearest(all);

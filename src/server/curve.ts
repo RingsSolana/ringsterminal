@@ -1,6 +1,7 @@
-// rings_curve server side, devnet only and off unless RINGS_CURVE=1. relays members' creations, trades, exits and
-// stakes (plus what stake/creator keys sign), pays staker rewards each round, keeps the history cache (curveHistory.ts)
-// that the board, trade feeds and record scans read. coin metadata (saved, served, read for the board) is curveMeta.ts
+// rings_curve server side, devnet only and off unless RINGS_CURVE=1. relays members' creations, trades, exits, stakes
+// and loans (plus what stake/creator/loan keys sign), pays staker rewards each round, keeps the history cache
+// (curveHistory.ts) that the board, trade feeds and record scans read. coin metadata (saved, served, read for the
+// board) is curveMeta.ts
 // relayer key = RINGS_CURVE_RELAYER_KEY (keypair file), has to be the one the curve's config names. mainnet needs its
 // own key there, never the upgrade authority
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
@@ -54,8 +55,8 @@ const PAYOUT_CU = 150_000;
 const SOL_DECIMALS = 9;
 // a pair coin's ix has the fields of the SOL one it's named after (+ a trade's route), relayer and key in the same spot
 const KINDS = [
-  "create", "create_and_buy", "buy", "sell", "hand_in", "exit", "stake", "refill", "unstake", "claim_creator",
-  "create_pair", "create_and_buy_pair", "buy_pair", "sell_pair", "hand_in_pair", "exit_pair", "unstake_pair", "claim_creator_pair",
+  "create", "create_and_buy", "buy", "sell", "hand_in", "exit", "stake", "refill", "unstake", "claim_creator", "borrow", "repay",
+  "create_pair", "create_and_buy_pair", "buy_pair", "sell_pair", "hand_in_pair", "exit_pair", "unstake_pair", "claim_creator_pair", "borrow_pair", "repay_pair",
 ] as const;
 type Kind = (typeof KINDS)[number];
 type SolKind = Exclude<Kind, `${string}_pair`>;
@@ -63,11 +64,15 @@ const solKind = (kind: Kind) => kind.replace(/_pair$/, "") as SolKind;
 const paired = (kind: Kind) => kind !== solKind(kind);
 const DISC = Object.fromEntries(KINDS.map((k) => [k, Buffer.from(ring.disc(k)).toString("hex")])) as Record<Kind, string>;
 // account index of the relayer per ix: 13th in trades (hand in too), 2nd in creations, 1st in an exit, 9th in a stake
-const RELAYER_INDEX: Record<SolKind, number> = { create: 1, create_and_buy: 1, buy: 12, sell: 12, hand_in: 12, exit: 0, stake: 8, refill: 3, unstake: 15, claim_creator: 8 };
-// and of the stake/creator key that signs the key-signed ones
-const KEY_INDEX: Partial<Record<SolKind, number>> = { refill: 1, unstake: 5, claim_creator: 2 };
+const RELAYER_INDEX: Record<SolKind, number> = {
+  create: 1, create_and_buy: 1, buy: 12, sell: 12, hand_in: 12, exit: 0, stake: 8, refill: 3, unstake: 15, claim_creator: 8, borrow: 13, repay: 14,
+};
+// and of the stake/creator/loan key that signs the key-signed ones
+const KEY_INDEX: Partial<Record<SolKind, number>> = { refill: 1, unstake: 5, claim_creator: 2, borrow: 5, repay: 5 };
 // and of the pair mint in a pair coin's
-const PAIR_MINT_INDEX: Partial<Record<Kind, number>> = { create_pair: 14, create_and_buy_pair: 20, buy_pair: 14, sell_pair: 14, hand_in_pair: 14, exit_pair: 4, unstake_pair: 17, claim_creator_pair: 10 };
+const PAIR_MINT_INDEX: Partial<Record<Kind, number>> = {
+  create_pair: 14, create_and_buy_pair: 20, buy_pair: 14, sell_pair: 14, hand_in_pair: 14, exit_pair: 4, unstake_pair: 17, claim_creator_pair: 10, borrow_pair: 15, repay_pair: 16,
+};
 const makes = (kind: Kind) => solKind(kind) === "create" || solKind(kind) === "create_and_buy";
 // pays the relayer per piece like a trade, answered once processed
 const tradeLike = (kind: Kind) => ["buy", "sell", "hand_in"].includes(solKind(kind));
@@ -102,11 +107,21 @@ const MESSAGES: Record<string, string> = {
   BadRoute: "This trade doesn't swap through the pool set for its pair.",
   NotPaired: "This coin isn't paired with that coin.",
   PairCoin: "This page is out of date for this coin. Nothing was spent: reload it and try again.",
+  NoLoans: "This coin has no loans.",
 };
-// hand-in wording for the same codes
-const HAND_IN_MESSAGES: Record<string, string> = {
-  TooSmall: "Too small: what those coins' share of the floor comes to rounds down to nothing.",
-  Slippage: "The floor moved. Nothing was spent; try again.",
+// hand-in and loan wording for the same codes
+const WORDING: Partial<Record<SolKind, Record<string, string>>> = {
+  hand_in: {
+    TooSmall: "Too small: what those coins' share of the floor comes to rounds down to nothing.",
+    Slippage: "The floor moved. Nothing was spent; try again.",
+  },
+  borrow: {
+    TooSmall: "Too small: what those coins' share of the pot comes to rounds down to nothing.",
+    Slippage: "The pot moved. Nothing was spent; try again.",
+    Unfunded: "The loan's SOL isn't there yet. Nothing was spent: try again in a minute.",
+    BadPayment: "The payment doesn't match this loan.",
+  },
+  repay: { BadPayment: "The payment doesn't pay this loan back exactly." },
 };
 
 // extra lamports per buy/sell piece on top of the network fee. 0 unless RINGS_CURVE_PROOF_FEE says otherwise
@@ -250,6 +265,17 @@ function paymentOf(kind: Kind, data: Buffer): { payment: Buffer; buy: bigint; fe
     if (makes(kind)) for (let i = 0; i < 3; i++) skipVec();
     // its key + the head of its payout records
     if (k === "stake") offset += 64;
+    // a loan's min out, then the record it lends into
+    if (k === "borrow") {
+      offset += 8;
+      skipRecipient();
+    }
+    // the records its tokens and SOL go back into
+    if (k === "repay") {
+      skipRecipient();
+      skipRecipient();
+      offset += 1; // spl_bump
+    }
     if (k === "create_and_buy") {
       buy = data.readBigUInt64LE(offset);
       offset += 8;
@@ -276,14 +302,15 @@ function paymentOf(kind: Kind, data: Buffer): { payment: Buffer; buy: bigint; fe
     const end = offset + 4 + data.readUInt32LE(offset);
     const payment = data.subarray(offset + 4, end);
     const after = data.length - end;
-    // a creation's opening, then its payee: 1 holders, 3 its floor, 2 + a key for its creator. a floor or creator coin
-    // can end on its extra fee
+    // a creation's opening, then its payee: 1 holders, 3 its floor, 4 its loans, 2 + a key for its creator. a floor,
+    // loans or creator coin can end on its extra fee
     const to = data[end + 6];
+    const own = to === ring.FLOOR || to === ring.LOANS;
     const launch =
       after === 0 ||
       after === 6 ||
-      (after === 7 && (to === ring.HOLDERS || to === ring.FLOOR)) ||
-      (after === 9 && to === ring.FLOOR) ||
+      (after === 7 && (to === ring.HOLDERS || own)) ||
+      (after === 9 && own) ||
       ((after === 39 || after === 41) && to === ring.CREATOR);
     if ((after === 0 || (makes(kind) && launch)) && payment[0] === ring.RING_TRANSACT) return { payment, buy, feeAt, route };
   } catch {
@@ -408,8 +435,10 @@ async function checkPayment(s: Service, kind: Kind, data: Buffer, accounts: Acco
   const [out] = t.transfers;
   if (t.transfers.length !== 1 || (out.kind !== 1 && out.kind !== 3)) throw new ApiError(400, "A relayed payment only makes one withdrawal from the pool.");
   if (kind === "stake" && out.kind !== 3) throw new ApiError(400, "A stake's payment brings its tokens.");
+  if (solKind(kind) === "borrow" && out.kind !== 3) throw new ApiError(400, "A loan's payment brings the coins it locks.");
   const sol = out.kind === 1 ? out.amount : 0n;
-  const cost = await ring.relayCost(s.client);
+  // a key-signed one sends the key's sig too
+  const cost = (await ring.relayCost(s.client)) + (KEY_INDEX[solKind(kind)] === undefined ? 0n : SIGNATURE_FEE);
   if (makes(kind)) {
     if (sol < (await ring.createCost(s.client, paired(kind))) + s.rent0 + buy) throw new ApiError(400, "The payment doesn't cover the creation.");
   } else {
@@ -619,7 +648,7 @@ async function landedAnswer(s: Service, sig: Signature, st: Status, until: numbe
 }
 
 // a minute at most: 250 ms between reads for the first 4 s, 500 after
-async function waitConfirmed(s: Service, sig: Signature, until: number) {
+async function waitConfirmed(s: Service, sig: Signature, until: number, kind?: Kind) {
   const sentAt = Date.now();
   const st = await untilConfirmed(
     () => statusOf(s, sig),
@@ -630,7 +659,7 @@ async function waitConfirmed(s: Service, sig: Signature, until: number) {
     },
   );
   if (!st) throw notConfirmed(sig, until);
-  return landedAnswer(s, sig, st, until);
+  return landedAnswer(s, sig, st, until, kind);
 }
 
 // the relay fee at the end of an ix, past its `records` ring records (unstake has 2, a pair coin's 3, + its pool vault
@@ -647,11 +676,12 @@ function feeAfterRecords(data: Buffer, records: number) {
   throw new ApiError(400, "Bad instruction.");
 }
 
-// sends a refill, unstake or creator claim that a stake's or creator's key signed. ring.keySignedTx compiles it in the
-// browser, here it's compiled again and the relayer's sig added. sent once, on the blockhash it signed: one the node
-// doesn't know yet comes back w/ code "Blockhash" so the browser signs again. a stake's sends go one at a time with its
-// payouts, which is why a refill names the payout its records start at. an unstake pays its fee out of the SOL the
-// stake was opened with. a pair coin's creator claim pays it in the pair coin
+// sends a refill, unstake, creator claim, borrow or repay that a stake's, creator's or loan's key signed.
+// ring.keySignedTx compiles it in the browser, here it's compiled again and the relayer's sig added. sent once, on the
+// blockhash it signed: one the node doesn't know yet comes back w/ code "Blockhash" so the browser signs again. a
+// stake's sends go one at a time with its payouts, which is why a refill names the payout its records start at. an
+// unstake pays its fee out of the SOL the stake was opened with, a borrow and a repay out of the loan's. a pair coin's
+// creator claim pays it in the pair coin
 async function keyRelay(s: Service, kind: Kind, accounts: Accounts, data: Buffer, body: RelayBody) {
   const keyIndex = KEY_INDEX[solKind(kind)]!;
   const key = accounts[keyIndex]?.address;
@@ -672,12 +702,22 @@ async function keyRelay(s: Service, kind: Kind, accounts: Accounts, data: Buffer
 
   const send = async (sent: { sig?: Signature }) => {
     const signed = await signTransaction([s.relayer.keyPair], { ...tx, signatures: { ...tx.signatures, [key]: signature as unknown as SignatureBytes } });
-    if (!(await sendOrRefuse(s, signed, "confirmed", { hashMiss: true }))) throw new ApiError(400, "Sign it again.", { code: "Blockhash" } satisfies RelayExtras);
+    if (!(await sendOrRefuse(s, signed, "confirmed", { hashMiss: true, kind }))) throw new ApiError(400, "Sign it again.", { code: "Blockhash" } satisfies RelayExtras);
     sent.sig = getSignatureFromTransaction(signed);
-    return waitConfirmed(s, sent.sig, Number(height));
+    return waitConfirmed(s, sent.sig, Number(height), kind);
   };
   const short = () => new ApiError(400, "The relay fee doesn't cover the network fees.");
 
+  // a borrow or repay brings the holder's payment too, checked like any other. its notes stay held until it's answered
+  if (solKind(kind) === "borrow" || solKind(kind) === "repay") {
+    if (!accounts.some((a) => a.address === s.client.tree)) throw new ApiError(400, "Not a payment from the pool's tree.");
+    const notes = holdNotes((await checkPayment(s, kind, data, accounts)).nullifiers);
+    try {
+      return await withLock(accounts[4].address, () => send({}));
+    } finally {
+      for (const n of notes) held.delete(n);
+    }
+  }
   if (kind === "claim_creator" || kind === "claim_creator_pair") {
     const least = kind === "claim_creator" ? KEY_SEND_FEE : await inPairNow(s, pairNamed(kind, accounts), KEY_SEND_FEE);
     if (feeAfterRecords(data, 1) < least) throw short();
@@ -862,7 +902,7 @@ function refusal(logs: readonly string[], onChain: boolean, sig?: string, kind?:
   // refused before any program ran, w/ the fee wallet nearly empty
   const dry = !onChain && !logs.length && purseEmpty();
   const why = onChain ? "The transaction failed on chain. Nothing was spent." : "The network refused this. Nothing was spent.";
-  const message = (kind && solKind(kind) === "hand_in" ? HAND_IN_MESSAGES[code] : undefined) ?? MESSAGES[code] ?? (dry ? "Rings' wallet for network fees is empty. Nothing was spent: try again later." : why);
+  const message = (kind && WORDING[solKind(kind)]?.[code]) ?? MESSAGES[code] ?? (dry ? "Rings' wallet for network fees is empty. Nothing was spent: try again later." : why);
   return new ApiError(onChain ? 409 : 400, message, { code, landed: onChain, ...(sig ? { sig } : {}), logs: logs.slice(-12) } satisfies RelayExtras);
 }
 
@@ -1263,8 +1303,10 @@ export type CoinRow = {
   lastTrade: number | null;
   opening: Opening | null; // null = its own fee from the start
   feeBps: number; // once open, incl the rewards' part
-  rewards: "holders" | "creator" | "floor" | null; // a floor coin's stay in it
+  rewards: "holders" | "creator" | "floor" | "loans" | null; // a floor or loans coin's stay in it
   floor: { held: string; paid: string; handIns: number } | null; // lamports held, paid out to hand ins, how many
+  // a loans coin's pot, what's lent out of it, the tokens locked under loans, loans open and made
+  loans: { pot: string; lent: string; locked: string; open: number; made: number } | null;
   // a pair coin's caps, volume, trades, floor, boost and rewards are in its pair coin, not lamports. payoutMin: the
   // least its stakes get paid
   pair: { mint: string; symbol: string; decimals: number; payoutMin: string } | null;
@@ -1308,8 +1350,9 @@ function coinsFrom(records: BoardRecord[]) {
         endCap: String(ring.endCap(config ? { ...ring.START, tokens_end: config.tokensEnd, curve_tokens: config.curveTokens } : ring.START, BigInt(start))),
         marketCap: start, dayAgoCap: start, supply: String(ring.TOTAL_SUPPLY), boost: null, progressBps: 0, bonded: false, bondedAt: null, trades: 0, volume24h: "0", lastTrade: null,
         opening: r.opening ? { feeBps: r.opening.feeBps, seconds: r.opening.seconds } : null, feeBps: Number(e.feeBps),
-        rewards: !r.rewards ? null : kind === ring.HOLDERS ? "holders" : kind === ring.FLOOR ? "floor" : "creator",
+        rewards: !r.rewards ? null : kind === ring.HOLDERS ? "holders" : kind === ring.FLOOR ? "floor" : kind === ring.LOANS ? "loans" : "creator",
         floor: kind === ring.FLOOR ? { held: "0", paid: "0", handIns: 0 } : null,
+        loans: kind === ring.LOANS ? { pot: "0", lent: "0", locked: "0", open: 0, made: 0 } : null,
         pair: pair && config ? { mint: pair.mint, symbol: pair.symbol, decimals: pair.decimals, payoutMin: String(config.payoutMin) } : null,
         feed: [], charts: new Map(),
       });
@@ -1328,6 +1371,13 @@ function coinsFrom(records: BoardRecord[]) {
       if (time >= day) coin.volume24h = String(BigInt(coin.volume24h) + BigInt(t.sol));
       coin.feed.push({ sig: r.sig, time, buy: t.buy, sol: t.sol, tokens: t.tokens, marketCap: t.marketCap, ...(r.swapped ? { swapSol: r.swapped.sol } : {}) });
       if (coin.floor && t.reward) coin.floor.held = String(BigInt(coin.floor.held) + BigInt(t.reward));
+      if (coin.loans && t.reward) coin.loans.pot = String(BigInt(coin.loans.pot) + BigInt(t.reward));
+    }
+    // a loan or its repay: the pot's own numbers after it, no price move
+    for (const [e, step] of [[r.borrowed, 1], [r.repaid, -1]] as const) {
+      const lending = e && coins.get(e.mint)?.loans;
+      if (!e || !lending) continue;
+      Object.assign(lending, { pot: e.pot, lent: e.lent, locked: e.locked, open: lending.open + step, made: lending.made + (step > 0 ? 1 : 0) });
     }
     // not a trade: the price stays, the burn takes its tokens out of the cap
     const handIn = r.handIn;
