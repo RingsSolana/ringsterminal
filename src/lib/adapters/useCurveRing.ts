@@ -1,8 +1,7 @@
 "use client";
-// The ring page: balances only this browser can see. SOL comes in through the Rings balance only (the wallet covers
-// what that can't, then one top-up moves it all in) and goes out to a wallet in pieces, so does a pair coin (USDC) the
-// ring got from pair coins' rewards, floors and change. rescan rebuilds the record from the curve's history; stakes
-// and coin rewards are in useCurveRingRewards
+// The ring page: balances only this browser can see. SOL and a pair coin (USDC) come in through the Rings balance only
+// (the wallet covers what that can't, then one top-up moves it all in) and go out to a wallet in pieces. rescan
+// rebuilds the record from the curve's history; stakes and coin rewards are in useCurveRingRewards
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { address, type Address } from "@solana/kit";
 import { coinHref } from "@/lib/curve/links";
@@ -12,7 +11,7 @@ import type { Pool } from "@/lib/curve/pairs.mjs";
 import { CurveError, curveSdk, errorText, faucetClaim, faucetLeft, readCoin, readPairPool, type PieceUpdate } from "@/lib/curve/member";
 import { useRing } from "@/lib/curve/useRing";
 import * as F from "@/lib/format";
-import { ACCOUNT_FEE_FLOAT, buildDeposit, depositFeeFloat, publicSol, sendWire, SOL_MINT } from "@/core/chain";
+import { ACCOUNT_FEE_FLOAT, buildDeposit, depositFeeFloat, publicSol, publicTokens, sendWire, SOL_MINT } from "@/core/chain";
 import { NETWORK, solscanTx } from "@/lib/network";
 import { cancelledText, useRings } from "@/lib/rings";
 import { logoOf, PAIRS, pairUnit, SOL_UNIT, unitOf, unitText, useCurveCoins, type Unit } from "./shared";
@@ -56,6 +55,9 @@ const exactLamports = (v: string, decimals = 9) => {
   return m ? BigInt(m[1] || 0) * 10n ** BigInt(decimals) + BigInt(m[2].padEnd(decimals, "0")) : 0n;
 };
 const errText = (e: unknown) => cancelledText(errorText(e));
+const pairCalled = (symbol: string) => [...PAIRS.values()].find((p) => p.symbol === symbol);
+// the add card's pair coin as last read: what the wallet and the Rings balance hold of it, and its top-up fee
+type PairHeld = { mint: string; wallet: bigint | null; rings: bigint | null; fee: bigint | null };
 
 export function useCurveRing() {
   const rings = useRings();
@@ -71,8 +73,10 @@ export function useCurveRing() {
   const [values, setValues] = useState<Record<string, bigint>>({});
   // the pools behind a pair coin balance and the coins whose curves run in one, by pair mint
   const [pools, setPools] = useState<Map<string, Pool>>(new Map());
-  // what the take out sends: SOL or a pair coin's symbol
+  // what the take out sends and what the add card puts in: SOL or a pair coin's symbol
   const [outAsset, setOutAsset] = useState("SOL");
+  const [addAsset, setAddAsset] = useState("SOL");
+  const [addHeld, setAddHeld] = useState<PairHeld | null>(null);
   const [amounts, setAmounts] = useState({ entry: "", exit: "" });
   const [drip, setDrip] = useState<Drip>(DRIP_IDLE);
   const [tank, setTank] = useState<Tank | "off" | null>(null);
@@ -125,6 +129,26 @@ export function useCurveRing() {
       live = false;
     };
   }, [rings.address, rings.session, version]);
+
+  useEffect(() => {
+    const pair = pairCalled(addAsset);
+    if (!pair) return;
+    let live = true;
+    void (async () => {
+      const client = await curveSdk();
+      const s = rings.session;
+      const mint = address(pair.mint);
+      const [wallet, notes, fee] = await Promise.all([
+        rings.address ? publicTokens(client, address(rings.address), mint).catch(() => null) : null,
+        s ? ring.mainPoolNotes(client, s.account, mint).catch(() => null) : null,
+        member ? member.topUpFee(mint).catch(() => null) : null,
+      ]);
+      if (live) setAddHeld({ mint, wallet, rings: notes && notes.reduce((t, n) => t + n.utxo.amount, 0n), fee });
+    })();
+    return () => {
+      live = false;
+    };
+  }, [rings.address, rings.session, member, version, addAsset]);
 
   // every coin held with its curve, read again whenever the ring changes
   useEffect(() => {
@@ -189,38 +213,42 @@ export function useCurveRing() {
     return [...pieces];
   };
 
-  // one amount into the ring, always through the Rings balance. whatever that can't cover (amount + relay fee) gets
-  // deposited from the wallet first, with the account key's fee float, then one top-up moves the whole amount in.
-  // a deposit that landed is never sent twice: a retry finds it sitting in the Rings balance
+  // one amount of SOL or the add card's pair coin into the ring, always through the Rings balance. whatever that can't
+  // cover (amount + relay fee) gets deposited from the wallet first, with the account key's fee float, then one top-up
+  // moves the whole amount in. a deposit that landed is never sent twice: a retry finds it sitting in the Rings balance
   const add = useCallback(
     async (amount: string) => {
-      const lamports = exactLamports(amount);
+      const pair = pairCalled(addAsset);
+      const asset = pair ? address(pair.mint) : SOL_MINT;
+      const shown = (v: bigint) => (pair ? unitText(v, pairUnit(pair), 4) : F.sol(v, 4));
+      const units = exactLamports(amount, pair ? pair.decimals : 9);
       const s = rings.session;
-      if (!member || !s || lamports === 0n) return;
+      if (!member || !s || units === 0n) return;
       let pieces: Action["pieces"] = [];
       const step = (i: number, state: PieceUpdate["state"], text: string, sig?: string) => {
         pieces = [...pieces];
         pieces[i] = { n: i + 1, state, text, href: sig ? solscanTx(sig) : null };
         return pieces;
       };
-      const into = `${F.sol(lamports, 4)} into your ring`;
+      const into = `${shown(units)} into your ring`;
       let gap = 0n;
       let deposited = false;
       setAction({ ...IDLE, kind: "entry", state: "proving", summary: "Reading your Rings balance" });
       try {
         const client = await curveSdk();
-        const [fee, notes] = await Promise.all([ring.relayCost(client), ring.mainPoolSol(client, s.account)]);
+        const [fee, notes] = await Promise.all([member.topUpFee(asset), ring.mainPoolNotes(client, s.account, asset)]);
         const have = notes.reduce((t, n) => t + n.utxo.amount, 0n);
-        gap = lamports + fee > have ? lamports + fee - have : 0n;
+        gap = units + fee > have ? units + fee - have : 0n;
         if (gap > 0n) {
-          const toRings = `${F.sol(gap, 4)} into your Rings balance`;
+          const toRings = `${shown(gap)} into your Rings balance`;
           setAction({ ...IDLE, kind: "entry", state: "signing", summary: `Step 1 of 2: ${toRings}` });
           const wallet = s.wallet.address as Address;
           const account = s.accountAddress as Address;
-          const float = await depositFeeFloat(s.client, wallet, account, gap);
+          // the float is SOL, a token deposit spends none of the wallet's besides it
+          const float = await depositFeeFloat(s.client, wallet, account, pair ? 0n : gap);
           const unsigned = await buildDeposit(s.client, {
             wallet,
-            mint: SOL_MINT,
+            mint: asset,
             amount: gap,
             recipientSeed: s.keys.accountSeed,
             topUp: float ? { to: account, lamports: float } : undefined,
@@ -230,38 +258,39 @@ export function useCurveRing() {
           const { signature, slot } = await sendWire(s.client, signed);
           deposited = true;
           setAction({ ...IDLE, kind: "entry", state: "sending", summary: "Waiting for your Rings balance to show it", pieces: step(0, "landed", toRings, signature) });
-          await Promise.race([ring.mainPoolSol(client, s.account, slot).catch(() => null), new Promise((r) => setTimeout(r, READ_WAIT))]);
+          await Promise.race([ring.mainPoolNotes(client, s.account, asset, slot).catch(() => null), new Promise((r) => setTimeout(r, READ_WAIT))]);
         }
         const i = gap > 0n ? 1 : 0;
         const show = (state: PieceUpdate["state"], sig?: string) => (gap > 0n ? step(i, state, into, sig) : []);
         setAction({ ...IDLE, kind: "entry", state: "proving", summary: "Proving the move into your ring", pieces: show("proving") });
-        const sig = await member.topUp(s, lamports, `Added ${F.sol(lamports, 4)} through the Rings balance`, (st) => {
+        const onStep = (st: "splitting" | "proving" | "sending") => {
           const sending = st === "sending";
           const summary = st === "splitting" ? "Setting the amount aside in your Rings balance" : sending ? "Sending" : "Proving the move into your ring";
           setAction({ ...IDLE, kind: "entry", state: sending ? "sending" : "proving", summary, pieces: show(sending ? "sending" : "proving") });
-        });
+        };
+        const sig = await member.topUp(s, units, `Added ${shown(units)} through the Rings balance`, { onStep, asset, fee });
         touch();
         setAmounts((a) => ({ ...a, entry: "" }));
-        setAction({ ...IDLE, kind: "entry", state: "done", summary: `${F.sol(lamports, 4)} added to your ring`, href: solscanTx(sig), pieces: show("landed", sig) });
+        setAction({ ...IDLE, kind: "entry", state: "done", summary: `${shown(units)} added to your ring`, href: solscanTx(sig), pieces: show("landed", sig) });
       } catch (e) {
         if (deposited) touch();
-        if (gap > 0n) step(deposited ? 1 : 0, "refused", deposited ? into : `${F.sol(gap, 4)} into your Rings balance`);
+        if (gap > 0n) step(deposited ? 1 : 0, "refused", deposited ? into : `${shown(gap)} into your Rings balance`);
         const why = errText(e);
         setAction({
           ...IDLE,
           kind: "entry",
           state: "failed",
-          error: deposited ? `${F.sol(gap, 4)} is in your Rings balance, but the move into your ring failed: ${why}` : why,
+          error: deposited ? `${shown(gap)} is in your Rings balance, but the move into your ring failed: ${why}` : why,
           pieces: gap > 0n ? pieces : [],
         });
       }
     },
-    [member, rings.session, touch],
+    [member, rings.session, touch, addAsset],
   );
 
   const exit = useCallback(
     async (amount: string, to: string) => {
-      const pair = [...PAIRS.values()].find((p) => p.symbol === outAsset);
+      const pair = pairCalled(outAsset);
       const unit = pair ? pairUnit(pair) : SOL_UNIT;
       const lamports = exactLamports(amount, unit.decimals);
       if (!member || lamports === 0n) return;
@@ -367,22 +396,32 @@ export function useCurveRing() {
       const b = mint ? byMint.get(mint) : undefined;
       return b?.pair ? unitOf(b.pair, null) : SOL_UNIT;
     };
+    // the add card: SOL, or a pair coin w/ its own fee once it's read (a wallet keeps none of a coin, the fees are SOL)
+    const addPair = pairCalled(addAsset);
+    const addUnit = addPair ? pairUnit(addPair) : SOL_UNIT;
+    const inPair = addPair && addHeld?.mint === addPair.mint ? addHeld : null;
+    const addFee = addPair ? (inPair?.fee ?? null) : fee;
+    const shown = (v: bigint) => (addPair ? unitText(v, addUnit, 4) : F.sol(v, 4));
+    const walletHas = addPair ? (inPair?.wallet ?? null) : walletSol;
+    const ringsHas = addPair ? (inPair?.rings ?? null) : ringsSol;
     // what can go in: the Rings balance plus the wallet minus what it keeps, less the relay fee twice for margin
-    const keep = WALLET_KEEP + (accountSol === null || accountSol < ACCOUNT_FEE_FLOAT / 2n ? ACCOUNT_FEE_FLOAT : 0n);
-    const fromWallet = walletSol !== null && walletSol > keep ? walletSol - keep : 0n;
-    const fromRings = ringsSol ?? 0n;
-    const entryMax = fromRings + fromWallet > fee * 2n ? fromRings + fromWallet - fee * 2n : 0n;
-    const want = exactLamports(amounts.entry);
-    const ringsPart = want + fee < fromRings ? want + fee : fromRings;
-    const walletPart = want + fee - ringsPart;
+    const keep = addPair ? 0n : WALLET_KEEP + (accountSol === null || accountSol < ACCOUNT_FEE_FLOAT / 2n ? ACCOUNT_FEE_FLOAT : 0n);
+    const fromWallet = walletHas !== null && walletHas > keep ? walletHas - keep : 0n;
+    const fromRings = ringsHas ?? 0n;
+    const margin = (addFee ?? 0n) * 2n;
+    const entryMax = fromRings + fromWallet > margin ? fromRings + fromWallet - margin : 0n;
+    const want = exactLamports(amounts.entry, addUnit.decimals);
+    const ringsPart = want + (addFee ?? 0n) < fromRings ? want + (addFee ?? 0n) : fromRings;
+    const walletPart = want + (addFee ?? 0n) - ringsPart;
     const route =
-      want === 0n || want > entryMax
+      want === 0n || want > entryMax || addFee === null
         ? null
         : walletPart === 0n
           ? "All from your Rings balance"
           : ringsPart === 0n
-            ? `${F.sol(walletPart, 4)} from your wallet`
-            : `${F.sol(ringsPart, 4)} from your Rings balance, ${F.sol(walletPart, 4)} from your wallet`;
+            ? `${shown(walletPart)} from your wallet`
+            : `${shown(ringsPart)} from your Rings balance, ${shown(walletPart)} from your wallet`;
+    const quotes = ["SOL", ...[...PAIRS.values()].map((p) => p.symbol)];
     return {
       balance: {
         sol: F.sol(solHeld, 4),
@@ -404,11 +443,14 @@ export function useCurveRing() {
       },
       add: {
         walletSol: walletSol === null ? null : F.sol(walletSol, 4),
-        ringsBalance: ringsSol === null ? null : F.sol(ringsSol, 4),
-        minEntry: "0.001 SOL",
-        entryMax: walletSol === null && ringsSol === null ? null : `${exactSol(entryMax)} SOL`,
-        overMsg: `Up to ${F.sol(entryMax, 4)}${walletSol ? `: ${F.sol(keep, 4)} stays in your wallet for network fees.` : "."}`,
+        // null = still locked, which the SOL read says
+        ringsBalance: ringsSol === null ? null : ringsHas === null ? "—" : shown(ringsHas),
+        minEntry: addPair ? `0.01 ${addPair.symbol}` : "0.001 SOL",
+        entryMax: (walletHas === null && ringsHas === null) || addFee === null ? null : `${exactSol(entryMax, addUnit.decimals)} ${addUnit.symbol}`,
+        overMsg: `Up to ${shown(entryMax)}${!addPair && walletSol ? `: ${F.sol(keep, 4)} stays in your wallet for network fees.` : "."}`,
         route,
+        ...(addPair ? { wallet: walletHas === null ? "—" : shown(walletHas), note: `Its relay fee is paid in ${addPair.symbol}. The network fees are paid in SOL from your wallet.` } : {}),
+        ...(PAIRS.size ? { assets: quotes, asset: addPair ? addPair.symbol : "SOL", unit: addUnit.symbol, logos: Object.fromEntries(quotes.map((tk) => [tk, logoOf(tk)])) } : {}),
       },
       out: {
         to: rings.address ?? "",
@@ -420,6 +462,10 @@ export function useCurveRing() {
       onOutAsset: (asset: string) => {
         setOutAsset(asset === "SOL" || PAIRS.size === 0 ? "SOL" : asset);
         setAmounts((a) => ({ ...a, exit: "" }));
+      },
+      onAddAsset: (asset: string) => {
+        setAddAsset(pairCalled(asset) ? asset : "SOL");
+        setAmounts((a) => ({ ...a, entry: "" }));
       },
       faucet,
       onFaucet: () => void claimFaucet(),
@@ -435,8 +481,8 @@ export function useCurveRing() {
           // a hand in is a share of the floor: small, so six places
           a.kind === "handIn" && a.sol ? unitText(a.sol, unitOfCoin(a.mint))
           : ["sell", "handIn", "stake", "unstake", "borrow", "repay"].includes(a.kind) ? `${F.amount(Number(a.amount) / 1e6, 2)} tokens`
-          // an exit of a pair coin names its mint, a claim names the coin
-          : a.kind === "exit" && a.mint && PAIRS.has(a.mint) ? unitText(a.amount, pairUnit(PAIRS.get(a.mint)!), 4)
+          // an exit or top-up of a pair coin names its mint, a claim names the coin
+          : (a.kind === "exit" || a.kind === "topUp") && a.mint && PAIRS.has(a.mint) ? unitText(a.amount, pairUnit(PAIRS.get(a.mint)!), 4)
           : a.kind === "claim" ? unitText(a.amount, unitOfCoin(a.mint), 4)
           : F.sol(BigInt(a.amount), 4),
         href: a.sig ? solscanTx(a.sig) : null,
@@ -446,7 +492,7 @@ export function useCurveRing() {
       onAmount: (what: "entry" | "exit", value: string) => setAmounts((a) => ({ ...a, [what]: String(value) })),
       onMax: (what: "entry" | "exit") => {
         const max = what === "entry" ? entryMax : exitMax;
-        setAmounts((a) => ({ ...a, [what]: exactSol(max, what === "entry" ? 9 : outDecimals) }));
+        setAmounts((a) => ({ ...a, [what]: exactSol(max, what === "entry" ? addUnit.decimals : outDecimals) }));
       },
       onRescan: () => void rescan(),
       onForget: () => void close(),
@@ -454,5 +500,5 @@ export function useCurveRing() {
       onCopy: (text: string) => void navigator.clipboard?.writeText(text).catch(() => {}),
       ringRewards,
     };
-  }, [version, board, member, ringState, walletSol, ringsSol, accountSol, values, pools, outAsset, amounts, rings, action, scan, faucet, add, exit, claimFaucet, rescan, close, ringRewards]);
+  }, [version, board, member, ringState, walletSol, ringsSol, accountSol, values, pools, outAsset, addAsset, addHeld, amounts, rings, action, scan, faucet, add, exit, claimFaucet, rescan, close, ringRewards]);
 }

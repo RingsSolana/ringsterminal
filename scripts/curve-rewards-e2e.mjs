@@ -55,9 +55,9 @@ const rpc = client.solanaRpc;
 const { relay, send, submit, curveOf } = relayKit(rpc, api);
 // ix signed by its key (seed), sent by the relayer
 const keyRelay = keyRelayer(rpc, relay, relayer);
-// relay or throw, the reply rides along as e.body
-async function must(ix, extra) {
-  const r = await relay(ix, extra);
+// relay or throw, the reply rides along as e.body. seed: the key that signs it too
+async function must(ix, extra, seed) {
+  const r = await (seed ? keyRelay(ix, seed, extra) : relay(ix, extra));
   if (r.status !== 200) throw Object.assign(new Error(`relay refused: ${r.status} ${r.error} ${r.code ?? ""}`), { body: r });
   return r;
 }
@@ -158,11 +158,14 @@ log("holders' pot", sol(potH.pot), "held", sol(potH.held), "| creator's held", s
 // ---- refusals before the stakes
 // records that don't lead to the head the stake's payment signed
 const wrong = await settled(async () => C.stakePiece({ c: H.c, plan: await C.stakePlan({ c: H.c, amount: 1_000_000_000n }), relayer }));
-await refused("a stake whose records don't match its head", await relay(wrong.ix, { records: wrong.pay.terms.records.slice(1).map(b64) }), "This stake's payout records don't match.");
-await refused("a stake without its records", await relay(wrong.ix), "This stake's payout records don't match.");
+await refused("a stake whose records don't match its head", await keyRelay(wrong.ix, wrong.seed, { records: wrong.pay.terms.records.slice(1).map(b64) }), "This stake's payout records don't match.");
+await refused("a stake without its records", await keyRelay(wrong.ix, wrong.seed), "This stake's payout records don't match.");
+// only its own key opens a stake
+await refused("a stake its key didn't sign", await relay(wrong.ix, { records: wrong.pay.terms.records.map(b64) }), "Bad signature.");
+await refused("a stake another key signed", await keyRelay(wrong.ix, C.signKey("not-this-stake").seed, { records: wrong.pay.terms.records.map(b64) }), "The key's signature doesn't match.");
 // a stake on the creator coin
 const onK = await settled(async () => C.stakePiece({ c: K.c, plan: await C.stakePlan({ c: K.c, amount: C.balance(K.mint) / 2n }), relayer }));
-await refused("a stake on a coin whose rewards go to its creator", await relay(onK.ix, { records: onK.pay.terms.records.map(b64) }), "NotForHolders");
+await refused("a stake on a coin whose rewards go to its creator", await keyRelay(onK.ix, onK.seed, { records: onK.pay.terms.records.map(b64) }), "NotForHolders");
 
 // ---- stake A: half the tokens w/ only 3 payout records, so it gets refilled below. stake B: all the rest, ended right
 // away. each opens on carol's SOL that an exit sends to its address first: its rent + what it keeps for refills (back
@@ -175,13 +178,13 @@ async function stake(amount, records, unfunded) {
   const plan = await settled(() => C.stakePlan({ c: H.c, amount }));
   C.payoutRecords = (key, from, count) => allRecords(key, from, Math.min(count, records));
   const p = await settled(() => C.stakePiece({ c: H.c, plan, relayer })).finally(() => (C.payoutRecords = allRecords));
-  if (unfunded) await refused("a stake whose SOL isn't at its address yet", await relay(p.ix, { records: p.pay.terms.records.map(b64) }), "Unfunded");
+  if (unfunded) await refused("a stake whose SOL isn't at its address yet", await keyRelay(p.ix, p.seed, { records: p.pay.terms.records.map(b64) }), "Unfunded");
   const pieces = await settled(async () => C.exitInPieces({ to: plan.address, amount: plan.short + (await relayCost(client)), relayer }));
   if (pieces.length !== 1) throw new Error(`a stake's SOL in ${pieces.length} exits`);
   const ex = await must(pieces[0].ix);
   C.exited(pieces[0]);
   const again = await C.stakePlan({ c: H.c, amount });
-  const r = await must(p.ix, { records: p.pay.terms.records.map(b64) });
+  const r = await must(p.ix, { records: p.pay.terms.records.map(b64) }, p.seed);
   C.staked(p, r, H.mint);
   return { p, r, plan, again, nets: [await relayerNet(ex.sig), await relayerNet(r.sig)] };
 }

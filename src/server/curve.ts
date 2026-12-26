@@ -13,7 +13,6 @@ import {
   createKeyPairSignerFromPrivateKeyBytes,
   createSolanaRpc,
   createSolanaRpcSubscriptions,
-  getAddressDecoder,
   getBase64EncodedWireTransaction,
   getSignatureFromTransaction,
   isAddress,
@@ -63,12 +62,12 @@ type SolKind = Exclude<Kind, `${string}_pair`>;
 const solKind = (kind: Kind) => kind.replace(/_pair$/, "") as SolKind;
 const paired = (kind: Kind) => kind !== solKind(kind);
 const DISC = Object.fromEntries(KINDS.map((k) => [k, Buffer.from(ring.disc(k)).toString("hex")])) as Record<Kind, string>;
-// account index of the relayer per ix: 13th in trades (hand in too), 2nd in creations, 1st in an exit, 9th in a stake
+// account index of the relayer per ix: 13th in trades (hand in too), 2nd in creations, 1st in an exit, 10th in a stake
 const RELAYER_INDEX: Record<SolKind, number> = {
-  create: 1, create_and_buy: 1, buy: 12, sell: 12, hand_in: 12, exit: 0, stake: 8, refill: 3, unstake: 15, claim_creator: 8, borrow: 13, repay: 14,
+  create: 1, create_and_buy: 1, buy: 12, sell: 12, hand_in: 12, exit: 0, stake: 9, refill: 3, unstake: 15, claim_creator: 8, borrow: 13, repay: 14,
 };
 // and of the stake/creator/loan key that signs the key-signed ones
-const KEY_INDEX: Partial<Record<SolKind, number>> = { refill: 1, unstake: 5, claim_creator: 2, borrow: 5, repay: 5 };
+const KEY_INDEX: Partial<Record<SolKind, number>> = { stake: 4, refill: 1, unstake: 5, claim_creator: 2, borrow: 5, repay: 5 };
 // and of the pair mint in a pair coin's
 const PAIR_MINT_INDEX: Partial<Record<Kind, number>> = {
   create_pair: 14, create_and_buy_pair: 20, buy_pair: 14, sell_pair: 14, hand_in_pair: 14, exit_pair: 4, unstake_pair: 17, claim_creator_pair: 10, borrow_pair: 15, repay_pair: 16,
@@ -263,8 +262,8 @@ function paymentOf(kind: Kind, data: Buffer): { payment: Buffer; buy: bigint; fe
     };
     // name, symbol, uri
     if (makes(kind)) for (let i = 0; i < 3; i++) skipVec();
-    // its key + the head of its payout records
-    if (k === "stake") offset += 64;
+    // the head of its payout records
+    if (k === "stake") offset += 32;
     // a loan's min out, then the record it lends into
     if (k === "borrow") {
       offset += 8;
@@ -378,7 +377,6 @@ export async function curveRelay(body: RelayBody) {
 
   const opens = kind === "exit_pair" ? await exitOpens(s, accounts) : undefined;
   const t = await checkPayment(s, kind, data, accounts, opens?.rent);
-  const opened = kind === "stake" ? await stakeRecords(accounts, data, body) : undefined;
   const notes = holdNotes(t.nullifiers);
   // trades are answered once processed (the browser checks them again at "confirmed"), creations and exits once confirmed
   const f = tradeLike(kind) ? feed() : undefined;
@@ -405,7 +403,6 @@ export async function curveRelay(body: RelayBody) {
       if (!(await sendOrRefuse(s, signed, f ? "processed" : "confirmed", { hashMiss: tries === 0, kind }))) continue;
       sig = getSignatureFromTransaction(signed);
     }
-    if (opened) keepRecords(opened);
     // last block height its blockhash allows. past it, one never seen never lands
     const until = Number(lifetime!.lastValidBlockHeight);
     const answer = await confirmRelayed(s, sig, until, f, kind);
@@ -442,12 +439,10 @@ async function checkPayment(s: Service, kind: Kind, data: Buffer, accounts: Acco
   if (makes(kind)) {
     if (sol < (await ring.createCost(s.client, paired(kind))) + s.rent0 + buy) throw new ApiError(400, "The payment doesn't cover the creation.");
   } else {
-    const fee = data.readBigUInt64LE(feeAt);
+    // an exit to the relayer is a top-up from a Rings balance, the relayer gets all of it
+    const fee = solKind(kind) === "exit" && accounts[1].address === s.relayer.address ? out.amount : data.readBigUInt64LE(feeAt);
     const proof = tradeLike(kind) ? proofFee() : 0n;
-    const short =
-      kind === "hand_in_pair" || kind === "exit_pair"
-        ? fee < (await inPairNow(s, pair!, cost + proof + rent))
-        : fee + (kind === "exit" && accounts[1].address === s.relayer.address ? sol : 0n) < cost + proof;
+    const short = kind === "hand_in_pair" || kind === "exit_pair" ? fee < (await inPairNow(s, pair!, cost + proof + rent)) : fee < cost + proof;
     if (short) {
       // a trade that's short names the fee, so a page that read an older one pays it from then on
       if (proof) throw new ApiError(400, "The relay fee doesn't cover the network and proof fees.", { code: "ProofFee", proofFee: proof.toString() } satisfies RelayExtras);
@@ -605,12 +600,11 @@ function recordsOf(v: unknown, head: Uint8Array): Buffer[] {
   return records;
 }
 
-// a new stake's address (account 3) + its payout records. its key and their head sit in `data`
+// a new stake's address (account 3) + its payout records. its key is account 4, their head sits in `data`
 async function stakeRecords(accounts: Accounts, data: Buffer, body: RelayBody) {
-  const key = getAddressDecoder().decode(data.subarray(8, 40));
-  const stake = await ring.stakeAddress(accounts[1].address, key);
+  const stake = await ring.stakeAddress(accounts[1].address, accounts[4].address);
   if (accounts[3]?.address !== stake) throw new ApiError(400, "Bad stake account.");
-  return { stake, records: recordsOf(body.records, data.subarray(40, 72)) };
+  return { stake, records: recordsOf(body.records, data.subarray(8, 40)) };
 }
 
 // keeps a new stake's records once a node took it (a refusal, eg for a stake that's already open, changes none).
@@ -676,7 +670,7 @@ function feeAfterRecords(data: Buffer, records: number) {
   throw new ApiError(400, "Bad instruction.");
 }
 
-// sends a refill, unstake, creator claim, borrow or repay that a stake's, creator's or loan's key signed.
+// sends a stake, refill, unstake, creator claim, borrow or repay that a stake's, creator's or loan's key signed.
 // ring.keySignedTx compiles it in the browser, here it's compiled again and the relayer's sig added. sent once, on the
 // blockhash it signed: one the node doesn't know yet comes back w/ code "Blockhash" so the browser signs again. a
 // stake's sends go one at a time with its payouts, which is why a refill names the payout its records start at. an
@@ -700,20 +694,25 @@ async function keyRelay(s: Service, kind: Kind, accounts: Accounts, data: Buffer
   const tx = ring.keySignedTx({ programAddress: ring.CURVE, accounts, data }, s.relayer.address, { blockhash: hash, lastValidBlockHeight: BigInt(height) });
   if (!ring.keySigned(tx, key, signature)) throw new ApiError(400, "The key's signature doesn't match.");
 
-  const send = async (sent: { sig?: Signature }) => {
+  // took: runs once a node took it
+  const send = async (sent: { sig?: Signature }, took?: () => void) => {
     const signed = await signTransaction([s.relayer.keyPair], { ...tx, signatures: { ...tx.signatures, [key]: signature as unknown as SignatureBytes } });
     if (!(await sendOrRefuse(s, signed, "confirmed", { hashMiss: true, kind }))) throw new ApiError(400, "Sign it again.", { code: "Blockhash" } satisfies RelayExtras);
     sent.sig = getSignatureFromTransaction(signed);
+    took?.();
     return waitConfirmed(s, sent.sig, Number(height), kind);
   };
   const short = () => new ApiError(400, "The relay fee doesn't cover the network fees.");
 
-  // a borrow or repay brings the holder's payment too, checked like any other. its notes stay held until it's answered
-  if (solKind(kind) === "borrow" || solKind(kind) === "repay") {
+  // a stake, borrow or repay brings the holder's payment too, checked like any other. its notes stay held until it's
+  // answered. a new stake's payout records are kept once a node took it
+  if (kind === "stake" || solKind(kind) === "borrow" || solKind(kind) === "repay") {
     if (!accounts.some((a) => a.address === s.client.tree)) throw new ApiError(400, "Not a payment from the pool's tree.");
-    const notes = holdNotes((await checkPayment(s, kind, data, accounts)).nullifiers);
+    const t = await checkPayment(s, kind, data, accounts);
+    const opened = kind === "stake" ? await stakeRecords(accounts, data, body) : undefined;
+    const notes = holdNotes(t.nullifiers);
     try {
-      return await withLock(accounts[4].address, () => send({}));
+      return await withLock(accounts[kind === "stake" ? 3 : 4].address, () => send({}, opened && (() => keepRecords(opened))));
     } finally {
       for (const n of notes) held.delete(n);
     }

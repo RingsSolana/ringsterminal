@@ -370,3 +370,12 @@ export async function privateTransfer(
 export async function publicSol(client: SprClient, who: Address) {
   return (await client.solanaRpc.getBalance(who).send()).value;
 }
+
+// who's public amount of mint in its own token acct, 0n while it has none
+export async function publicTokens(client: SprClient, who: Address, mint: Address) {
+  const { tokenProgram } = await mintInfo(client, mint);
+  const { value } = await client.solanaRpc.getAccountInfo(await getAssociatedTokenAddress(who, mint, tokenProgram), { encoding: "base64" }).send();
+  if (!value) return 0n;
+  const data = Uint8Array.from(atob(value.data[0]), (c) => c.charCodeAt(0));
+  return new DataView(data.buffer).getBigUint64(64, true);
+}

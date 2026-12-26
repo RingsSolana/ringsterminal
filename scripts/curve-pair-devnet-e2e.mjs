@@ -438,7 +438,7 @@ async function fundAt(plan) {
 const plan = await A.stakePlan({ c: H, amount: A.balance(H.mint) });
 await fundAt(plan);
 const sp = await A.stakePiece({ c: H, plan, relayer: relayer.address });
-r = sent(await send([sp.ix], [relayer]));
+r = sent(await submit(await keySigned(sp.ix, sp.seed, sp.key)));
 A.staked(sp, r, H.mint);
 let hb = await books(H);
 check("the stake", hb.s.rewards.staked === plan.tokens && hb.s.rewards.stakes === 1 && r.payer === 0n);

@@ -1,7 +1,7 @@
 // Client for rings_curve, shared by the pages, the server and every script. In file order:
 //   constants, pdas and byte helpers
 //   RingWallet: a member's ring, its notes and the payments that spend them, scan() and read()
-//   the proof queue (inTurn), mainPoolSol, the admin ixs, relayCost / stakeRent / loanRent / createCost
+//   the proof queue (inTurn), mainPoolNotes, the admin ixs, relayCost / stakeRent / loanRent / createCost
 //   ix builders, createIx down to repayIx (readCurve, readStake and readLoan sit among them), keySignedTx
 //   event decoders, tradeEvent down to repaidEvent
 //   curve and rewards math after math.rs: the quotes, after*(), streamAt, earned
@@ -148,6 +148,18 @@ const termsHash = (side, mint, tree, { relayFee, to, refund, key, minRate }) =>
     `rings-curve/${side}`, enc.encode(mint), enc.encode(tree), u64(relayFee), to,
     side === "create-buy-pair" ? [] : option(refund), minRate === undefined ? [] : u64(minRate), key ? enc.encode(key) : [],
   );
+
+// transfer withdraws amount of asset to `to`, an spl asset's to the token acct `to`. returns the withdrawal as prove()
+// names it
+async function withdrawTo(transfer, asset, amount, to, mint = asset) {
+  if (asset === SOL_MINT) {
+    transfer.withdraw(asset, amount, WithdrawalTarget.sol({ recipient: to }));
+    return { kind: "sol", recipient: to };
+  }
+  const [splTokenInterface, splInterfaceBump] = await splInterfaceWithBump(mint);
+  transfer.withdraw(asset, amount, WithdrawalTarget.spl({ recipientTokenAccount: to, splInterfaceBump }));
+  return { kind: "spl", mint, splTokenInterface, recipientTokenAccount: to, tokenProgram: TOKEN };
+}
 
 // lib.rs link(): a payout record's bytes hashed with the hash of the ones after it
 export const payoutLink = (record, next) => sha("rings-curve/payout", record, next);
@@ -380,15 +392,7 @@ export class RingWallet {
     const restId = this.payKey("change", list);
     const restKp = this.key(restId);
     transfer.send(this.sealedTo(restKp), asset, rest);
-    let withdrawal;
-    if (asset === SOL_MINT) {
-      transfer.withdraw(asset, amount, WithdrawalTarget.sol({ recipient: to }));
-      withdrawal = { kind: "sol", recipient: to };
-    } else {
-      const [splTokenInterface, splInterfaceBump] = await splInterfaceWithBump(mint ?? asset);
-      transfer.withdraw(asset, amount, WithdrawalTarget.spl({ recipientTokenAccount: to, splInterfaceBump }));
-      withdrawal = { kind: "spl", mint: mint ?? asset, splTokenInterface, recipientTokenAccount: to, tokenProgram: TOKEN };
-    }
+    const withdrawal = await withdrawTo(transfer, asset, amount, to, mint ?? asset);
     const terms = trade && (await this.terms(trade, list));
     let proven;
     try {
@@ -447,7 +451,7 @@ export class RingWallet {
   // main pool -> ring: owner's notes there (a synced Wallet's unspent SOL) become one ring note, minus relayFee, which
   // reaches the relayer through exit with the relayer as to. the main pool shows that owner spent, not how much.
   // notes move whole, so split them in the main pool first
-  async topUp({ owner, notes, relayer, relayFee }) {
+  async topUp({ owner, notes, relayer, relayFee, asset = SOL_MINT }) {
     const total = notes.reduce((s, n) => s + n.utxo.amount, 0n);
     if (total <= relayFee) throw new Error("the notes don't cover the relay fee");
     const inputs = notes.map((n) => ProofInputUtxo.fromKeypair(n.utxo, owner, {}, this.client.treeId));
@@ -455,12 +459,13 @@ export class RingWallet {
     const id = this.take();
     const kp = this.key(id);
     const amount = total - relayFee;
-    transfer.send(this.sealedTo(kp), SOL_MINT, amount);
+    transfer.send(this.sealedTo(kp), asset, amount);
+    // the fee goes through the relayer's exit vault, a token's through the vault's token acct
     const vault = await exitVault(relayer);
-    transfer.withdraw(SOL_MINT, relayFee, WithdrawalTarget.sol({ recipient: vault }));
+    const withdrawal = await withdrawTo(transfer, asset, relayFee, asset === SOL_MINT ? vault : await tokenAccount(vault, asset));
     try {
-      const { data, accounts, outputs } = await this.prove(transfer, owner, relayer, { kind: "sol", recipient: vault }, { label: kp });
-      return { data, accounts, spends: notes, utxo: { key: OWNER, id, asset: SOL_MINT, amount, blinding: this.ours(outputs, amount).blinding } };
+      const { data, accounts, outputs } = await this.prove(transfer, owner, relayer, withdrawal, { label: kp });
+      return { data, accounts, spends: notes, utxo: { key: OWNER, id, asset, amount, blinding: this.ours(outputs, amount).blinding } };
     } finally {
       kp.destroy();
     }
@@ -828,12 +833,13 @@ export class RingWallet {
    * (cutPart) so no buy shows in it, or whole when amount is all the ring holds (then it's stakesFor stakes, one after
    * another), plus the stake key named after the set and its address.
    * The holder's SOL opens the stake and goes to that address first: rent + REFILL_SOL (back when it ends) and
-   * relayFee, its network cost. short = what the address still lacks. A set whose address already holds more (a stake
-   * that didn't land after its SOL did) goes first.
+   * relayFee, its network cost w/ the stake key's sig. short = what the address still lacks. A set whose address
+   * already holds more (a stake that didn't land after its SOL did) goes first.
    */
   async stakePlan({ c, amount }) {
-    const [p, rent, relayFee] = await Promise.all([this.parked(c, amount, "stake", stakeAddress), stakeRent(this.client), relayCost(this.client)]);
+    const [p, rent, cost] = await Promise.all([this.parked(c, amount, "stake", stakeAddress), stakeRent(this.client), relayCost(this.client)]);
     if (p.tokens < MIN_STAKE) throw new Error("Stake at least one token.");
+    const relayFee = cost + 5_000n;
     const need = rent + REFILL_SOL + relayFee;
     return { list: p.list, tokens: p.tokens, key: p.key, address: p.address, relayFee, short: p.has < need ? need - p.has : 0n };
   }
@@ -909,11 +915,13 @@ export class RingWallet {
   }
 
   // the payment for a stakePlan: its tokens into the curve's token acct, signing the stake key, the head of its payout
-  // records and relayFee, which the stake pays the relayer out of the SOL at its address
+  // records and relayFee, which the stake pays the relayer out of the SOL at its address. the stake key signs the tx
+  // too, seed is its
   async stakePiece({ c, plan, relayer }) {
     const trade = { side: "stake", mint: c.mint, relayFee: plan.relayFee };
     const pay = await this.retryUnlisted(() => this.withdrawal({ asset: c.mint, amount: plan.tokens, to: c.tokenVault, payer: relayer, mint: c.mint, spends: plan.list, trade }));
-    return { pay, tokens: plan.tokens, relayFee: plan.relayFee, key: pay.terms.key, ix: await stakeIx(c, relayer, pay) };
+    const seed = this.signKey(this.payKey("stake", pay.spends)).seed;
+    return { pay, tokens: plan.tokens, relayFee: plan.relayFee, key: pay.terms.key, ix: await stakeIx(c, relayer, pay), seed };
   }
 
   // books a landed stake. it's kept like this until the history has it
@@ -1335,8 +1343,8 @@ function inTurn(prove) {
   return turn;
 }
 
-// owner's unspent SOL notes in the main pool, once the indexer has slot. what topUp spends
-export async function mainPoolSol(client, owner, slot) {
+// owner's unspent notes of asset in the main pool, once the indexer has slot. what topUp spends
+export async function mainPoolNotes(client, owner, asset, slot) {
   const wallet = new Wallet({ identity: owner.shieldedAddress() });
   const keys = LocalShieldedKeys.fromKeypair(owner);
   try {
@@ -1344,8 +1352,10 @@ export async function mainPoolSol(client, owner, slot) {
   } finally {
     keys.destroy();
   }
-  return wallet.utxos().filter((u) => !u.spent && u.utxo.asset === SOL_MINT && u.utxo.ringProgramId === undefined && u.outputContext.tree === client.tree);
+  return wallet.utxos().filter((u) => !u.spent && u.utxo.asset === asset && u.utxo.ringProgramId === undefined && u.outputContext.tree === client.tree);
 }
+
+export const mainPoolSol = (client, owner, slot) => mainPoolNotes(client, owner, SOL_MINT, slot);
 
 // sets the config's relayer. authority = the program's upgrade authority
 export async function setRelayerIx({ payer, authority, relayer }) {
@@ -1762,7 +1772,8 @@ export const boostIx = (c) => ({
 });
 
 // a stake on the terms its payment signed (stakePiece): its key, the head of its payout records and the relayer's fee,
-// which comes out of the SOL the holder sent to the stake's address first (stakePlan)
+// which comes out of the SOL the holder sent to the stake's address first (stakePlan). the key signs too (keySignedTx)
+// so nobody else opens a stake on that SOL
 export async function stakeIx(c, relayer, payment) {
   const { key, head, relayFee } = payment.terms;
   return {
@@ -1772,6 +1783,7 @@ export async function stakeIx(c, relayer, payment) {
       { address: c.mint, role: AccountRole.READONLY },
       { address: c.tokenVault, role: AccountRole.WRITABLE },
       { address: await stakeAddress(c.mint, key), role: AccountRole.WRITABLE },
+      { address: key, role: AccountRole.READONLY_SIGNER },
       { address: SHIELDED_POOL_PROGRAM_ID, role: AccountRole.READONLY },
       { address: TOKEN, role: AccountRole.READONLY },
       { address: SYSTEM, role: AccountRole.READONLY },
@@ -1779,7 +1791,7 @@ export async function stakeIx(c, relayer, payment) {
       { address: relayer, role: AccountRole.WRITABLE_SIGNER },
       ...payment.accounts,
     ],
-    data: Buffer.concat([disc("stake"), enc.encode(key), head, u64(relayFee), vec(payment.data)]),
+    data: Buffer.concat([disc("stake"), head, u64(relayFee), vec(payment.data)]),
   };
 }
 
@@ -2126,11 +2138,11 @@ export async function exitPairIxs(to, payment, o) {
   ];
 }
 
-// cu limit for txs a stake, creator or loan key signs. a borrow or repay carries a ring payment, so it gets what a
-// trade gets
+// cu limit for txs a stake, creator or loan key signs. a stake, borrow or repay carries a ring payment, so it gets
+// what a trade gets
 export const KEY_CU = 400_000;
 export const LOAN_CU = 600_000;
-const PAYING = ["borrow", "borrow_pair", "repay", "repay_pair"].map(disc);
+const PAYING = ["stake", "borrow", "borrow_pair", "repay", "repay_pair"].map(disc);
 
 // the tx relayer sends ix in. lifetime = { blockhash, lastValidBlockHeight }. it compiles byte for byte the same in the
 // browser and on the server, which is what lets the key ix names as a signer sign the message first (keySignature)

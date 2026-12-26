@@ -107,7 +107,7 @@ export type HandInPiece = SellPiece;
 // floor value per token = held lamports / the mint's supply
 export type Floor = { held: bigint; supply: bigint };
 export type ExitPiece = { pay: Payment; relayFee: bigint; amount: bigint; ix: Ix; made?: Note[] };
-export type StakePiece = { pay: Payment; tokens: bigint; relayFee: bigint; key: Address; ix: Ix; made?: Note[] };
+export type StakePiece = { pay: Payment; tokens: bigint; relayFee: bigint; key: Address; ix: Ix; seed: Bytes; made?: Note[] };
 // from RingWallet.stakePlan. short = the SOL its address still lacks befor the stake can open
 export type StakePlan = { list: Note[]; tokens: bigint; key: Address; address: Address; relayFee: bigint; short: bigint };
 // from RingWallet.loanPlan, short like a stake's
@@ -323,6 +323,7 @@ export function tokenAccount(owner: Address, mint: Address): Promise<Address>;
 export function pairAddress(mint: Address): Promise<Address>;
 export function readPair(d: Buffer): PairConfig;
 export function ringFetch(base?: typeof fetch): typeof fetch;
+export function mainPoolNotes(client: Client, owner: Keypair, asset: Address, slot?: bigint | number): Promise<WalletUtxo[]>;
 export function mainPoolSol(client: Client, owner: Keypair, slot?: bigint | number): Promise<WalletUtxo[]>;
 export function setRelayerIx(a: { payer: Address; authority: Address; relayer: Address }): Promise<Ix>;
 export function closeCurveIx(a: { authority: Address; mint: Address; to: Address }): Promise<Ix>;
@@ -485,7 +486,7 @@ export class RingWallet {
     };
     expiry?: number; prover?: Client;
   }): Promise<Payment>;
-  topUp(o: { owner: Keypair; notes: readonly WalletUtxo[]; relayer: Address; relayFee: bigint }): Promise<{ data: Bytes; accounts: Meta[]; spends: readonly WalletUtxo[]; utxo: Note }>;
+  topUp(o: { owner: Keypair; notes: readonly WalletUtxo[]; relayer: Address; relayFee: bigint; asset?: Address }): Promise<{ data: Bytes; accounts: Meta[]; spends: readonly WalletUtxo[]; utxo: Note }>;
   indexed(u: Note, ms?: number): Promise<boolean>;
   settle(spends: Note[], ...created: (Note | undefined)[]): Note[];
   unsettle(spends: Note[], made?: Note[]): void;

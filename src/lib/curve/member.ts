@@ -342,7 +342,7 @@ function sameTrade(a: readonly string[], b: readonly string[]) {
 }
 
 // made: the notes it gave the ring, once booked. extra: sent to the relay along with the ix. seed: a key that signs it
-// too, a loan's
+// too, a stake's or loan's
 type Piece = { ix: Ix; pay: ring.Payment; made?: Note[]; extra?: Record<string, unknown>; seed?: Uint8Array };
 
 // tokens and SOL at the curve itself, ie before its 1%
@@ -865,36 +865,48 @@ export class MemberRing {
     else this.noted.delete(sig);
   }
 
-  // SOL in from the session's Rings balance: a note of exactly lamports + relay fee (split off by a private transfer to
-  // itself if there's none), then that note into the ring. On chain it shows that the account paid, not how much.
-  async topUp(session: RingsSession, lamports: bigint, text: string, onStep?: (step: "splitting" | "proving" | "sending") => void) {
+  // SOL or a pair coin (asset) in from the session's Rings balance: a note of exactly amount + relay fee (split off by
+  // a private transfer to itself if there's none), then that note into the ring. On chain it shows that the account
+  // paid, not how much. A pair coin pays its relay fee in that coin, its exit goes to the relayer like SOL's. fee: the
+  // one a deposit for it was sized by, so a pool that moved since doesn't miss the note
+  async topUp(session: RingsSession, amount: bigint, text: string, o: { onStep?: (step: "splitting" | "proving" | "sending") => void; asset?: Address; fee?: bigint } = {}) {
+    const { onStep, asset = SOL_MINT } = o;
     // another device may have used the next entry key
     await this.catchUp().catch(() => {});
-    const fee = await ring.relayCost(this.client);
-    const need = lamports + fee;
+    const fee = o.fee ?? (await this.topUpFee(asset));
+    const need = amount + fee;
     const account = session.account;
-    let notes = (await ring.mainPoolSol(this.client, account)).filter((n) => n.utxo.amount === need);
+    const exact = async (slot?: bigint) => (await ring.mainPoolNotes(this.client, account, asset, slot)).filter((n) => n.utxo.amount === need);
+    let notes = await exact();
     if (!notes.length) {
       onStep?.("splitting");
       const seed = session.keys.accountSeed;
       // the pool wants this one signed by the prover, which ring payments aren't
-      const sent = await privateTransfer(session.client, { fromSeed: seed, payerSeed: seed, to: account.shieldedAddress(), mint: SOL_MINT, amount: need, mints: [SOL_MINT] });
-      notes = (await ring.mainPoolSol(this.client, account, sent.slot)).filter((n) => n.utxo.amount === need);
+      const sent = await privateTransfer(session.client, { fromSeed: seed, payerSeed: seed, to: account.shieldedAddress(), mint: asset, amount: need, mints: [asset] });
+      notes = await exact(sent.slot);
       if (!notes.length) throw new Error("The note for the top-up isn't readable yet. Try again in a moment.");
     }
     onStep?.("proving");
-    const top = await this.w.topUp({ owner: account, notes: notes.slice(0, 1), relayer: this.cfg.relayer, relayFee: fee });
+    const relayer = this.cfg.relayer;
+    const top = await this.w.topUp({ owner: account, notes: notes.slice(0, 1), relayer, relayFee: fee, asset });
     onStep?.("sending");
-    const l = await relay(await ring.exitIx(this.cfg.relayer, top, { relayer: this.cfg.relayer })).catch(async (e) => {
+    const ix = asset === SOL_MINT ? await ring.exitIx(relayer, top, { relayer }) : await ring.exitPairIx(relayer, top, { relayer, mint: asset });
+    const l = await relay(ix).catch(async (e) => {
       const there = await this.landedAnyway(e, () => !!this.w.known(top.utxo), (history) => this.w.madeIn(history, top.utxo));
       if (!there) throw e;
       return there;
     });
     this.w.add(top.utxo);
-    this.note({ kind: "topUp", text, amount: lamports.toString(), sig: l.sig });
+    this.note({ kind: "topUp", text, amount: amount.toString(), sig: l.sig, ...(asset === SOL_MINT ? {} : { mint: asset }) });
     this.tell(l.sig, l.slot, [], [top.utxo]);
     this.joinUp();
     return l.sig;
+  }
+
+  // a top-up's relay fee, in its asset: the network cost, a pair coin's at its pool's price
+  async topUpFee(asset: Address = SOL_MINT) {
+    const fee = await ring.relayCost(this.client);
+    return asset === SOL_MINT ? fee : pairs.feeInPair(await readPairPool(this.client, asset), asset, fee);
   }
 
   // Sends each piece as soon as its payment is proved and reports each outcome as it comes. A piece that wasn't
@@ -1716,10 +1728,11 @@ export class MemberRing {
     return this.send<ExitPiece>(pieces, booking, (u) => onPiece?.({ ...u, step: "sol" }));
   }
 
-  // holds: parked at the stake's address until it ends. fees: its funding exit, the stake itself and the unstake
+  // holds: parked at the stake's address until it ends. fees: its funding exit, the stake itself (w/ its key's sig)
+  // and the unstake
   async stakeCost(): Promise<{ holds: bigint; fees: bigint }> {
     const [rent, send] = await Promise.all([ring.stakeRent(this.client), ring.relayCost(this.client)]);
-    return { holds: rent + ring.REFILL_SOL, fees: 2n * send + KEY_SEND_FEE };
+    return { holds: rent + ring.REFILL_SOL, fees: 2n * send + SIGNATURE_FEE + KEY_SEND_FEE };
   }
 
   // ends stake `key`: its tokens, the SOL it holds and whatever it earned since the last payout come back into the
