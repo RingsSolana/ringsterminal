@@ -339,6 +339,8 @@ export function closeCurveIx(a: { authority: Address; mint: Address; to: Address
 // nb: the account readers use Buffer's readBigUInt64LE etc, a plain Uint8Array won't do
 export function readConfig(d: Buffer): Address;
 export function readRelayers(d: Buffer): Address[];
+export type RelayerRole = "main" | "partner";
+export function relayerRole(d: Buffer, key: Address): RelayerRole | null;
 export function relayCost(client: Client): Promise<bigint>;
 export function stakeRent(client: Client): Promise<bigint>;
 export function loanRent(client: Client): Promise<bigint>;

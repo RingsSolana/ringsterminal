@@ -8,7 +8,7 @@
     "build": "next build",
     "start": "next start",
     "typecheck": "tsc --noEmit",
-    "test": "tsx scripts/curve-chart-test.ts && tsx scripts/curve-history-test.ts",
+    "test": "tsx scripts/curve-chart-test.ts && tsx scripts/curve-history-test.ts && tsx scripts/curve-relayer-test.ts",
     "db:dev": "pglite-server --db=.devdata/pg --port=5446 --max-connections=64"
   },
   "dependencies": {
