@@ -14,7 +14,7 @@ const b58 = getBase58Decoder();
 const OTHER = "ComputeBudget111111111111111111111111111111";
 
 // -------------------------------------------------------------- a chain ----
-type Tx = { sig: string; slot: number; err?: unknown; tx: ring.RpcCurveTx };
+type Tx = { sig: string; slot: number; err?: unknown; tx: ring.LandedCurveTx };
 let made = 0;
 const bytes = (n: number, seed: number) => Uint8Array.from({ length: n }, (_, i) => (seed * 31 + i * 7 + (seed >> (i % 24))) & 255);
 // kinds: enter (an entry), nothing (an entry of 0), setting (a curve tx w/ nothing for a ring), named (only names the

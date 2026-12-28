@@ -24,7 +24,7 @@ import {
 } from "./curve-ring.mjs";
 import { fund } from "./curve-fund.mjs";
 import { olderWallet } from "./curve-older-notes.mjs";
-import { cut, emptied, noteKey, png, secs, short, sol, sum } from "./curve-bits.mjs";
+import { cut, emptied, noteKey, png, secs, short, sleep, sol, sum } from "./curve-bits.mjs";
 import { deployerSigner, historyOf, notRefused, onCrash, payerNet, relayKit, serviceApi, serviceClient, serviceConfig, settled, transfer } from "./curve-e2e.mjs";
 
 const ORIGIN = process.argv[2] ?? "http://127.0.0.1:3101";
@@ -80,7 +80,7 @@ async function confirmedLogs({ sig, logs }) {
   for (let i = 0; i < 60; i++) {
     const tx = await rpc.getTransaction(sig, { encoding: "json", maxSupportedTransactionVersion: 1, commitment: "confirmed" }).send();
     if (tx) return tx.meta.logMessages;
-    await new Promise((done) => setTimeout(done, 300));
+    await sleep(300);
   }
   return logs;
 }
@@ -160,7 +160,7 @@ log("coin made through the relay in", secs(t0), "s:", short(mint), "| on the boa
 // ---- two buys while the opening fee falls; the rest of the suite runs once it's down to the coin's own fee
 const madeAt = Number(createdEvent(r.logs).time);
 for (const at of [0, 15]) {
-  while ((await clock()) < madeAt + at) await new Promise((done) => setTimeout(done, 400));
+  while ((await clock()) < madeAt + at) await sleep(400);
   const [p] = await C.buyInPieces({ c, curve: tradingAt(await curveOf(c), (await clock()) - 2), amount: 2_000_000n, relayer });
   const logs = await confirmedLogs(await mustRelay(p.ix));
   C.bought(p, logs, mint);
@@ -241,7 +241,7 @@ log(`the next buy, ${Number(nextEv.time) - madeAt2} s after, paid the opening fe
 if (!nextRight || nextBps <= OWN2) throw new Error("the buy after the first didn't pay the opening fee");
 let page2;
 for (let i = 0; i < 30; i++) {
-  if (i) await new Promise((done) => setTimeout(done, 1_000));
+  if (i) await sleep(1_000);
   page2 = await api(`/api/curve/coins/${mint2}`);
   if (page2.trades?.length >= 2) break;
 }
@@ -266,7 +266,7 @@ for (const p of await C.sellInPieces({ c: c2, curve: tradingAt(await curveOf(c2)
   if (!right || bps <= OWN2) throw new Error("a sale while the opening fee falls didn't pay it");
 }
 
-while ((await clock()) < madeAt + opening.seconds) await new Promise((done) => setTimeout(done, 400));
+while ((await clock()) < madeAt + opening.seconds) await sleep(400);
 
 // ---- the relay's refusals, none of them sent; each one is built on a real buy
 const fee = await C.tradeFee();
@@ -416,7 +416,7 @@ const caughtUp = async () => {
   for (let i = 0; ; i++) {
     const all = await served();
     if (all.some((x) => x.sig === relayed.at(-1)) || i >= 40) return all;
-    await new Promise((r) => setTimeout(r, 500));
+    await sleep(500);
   }
 };
 const [onR, onD] = await Promise.all([buyOn(R), buyOn(D)]);
@@ -509,7 +509,7 @@ let page3;
 // the pool's boosts are feed rows too, as many as landed by now
 const traded = () => (page3.trades ?? []).filter((x) => !x.boost).length;
 for (let i = 0; i < 30; i++) {
-  if (i) await new Promise((done) => setTimeout(done, 1_000));
+  if (i) await sleep(1_000);
   page3 = await api(`/api/curve/coins/${mint3}`);
   if (page3.coin?.bonded && traded() >= poolEvs.length + 1) break;
 }
@@ -539,7 +539,7 @@ const shutTx = await rpc.getTransaction(shut.sig, { encoding: "json", maxSupport
 const closed = closedEvent(shutTx?.meta?.logMessages ?? []);
 let onBoard = true;
 for (let i = 0; i < 30 && onBoard; i++) {
-  if (i) await new Promise((r) => setTimeout(r, 1_000));
+  if (i) await sleep(1_000);
   onBoard = (await api("/api/curve/coins")).coins.some((x) => x.mint === mint);
 }
 const closedPage = await api(`/api/curve/coins/${mint}`);

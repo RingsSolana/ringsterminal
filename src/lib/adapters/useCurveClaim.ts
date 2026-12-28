@@ -8,7 +8,7 @@ import { ADDRESS, SOCIAL_NAME, isSocial, redirectWords, type SocialKind } from "
 import { usePoll } from "@/lib/hooks";
 import * as F from "@/lib/format";
 import { solscanTx } from "@/lib/network";
-import { copyText, cutAddress, pairUnit, SOL_UNIT, sums, unitText, type ApiCoin } from "./shared";
+import { copyText, cutAddress, pairUnit, SOL_UNIT, sumsText, unitText, type ActionStatus, type ApiCoin } from "./shared";
 
 type Account = { kind: SocialKind; id: string; name: string; display: string; avatar: string | null };
 type Payment = { at: string; amount: string; wallet: string; sig: string | null; state: "sending" | "sent"; mint: string };
@@ -17,7 +17,6 @@ type Answer = {
   kinds: SocialKind[]; account: Account | null; payments?: Payment[]; min?: string;
   coins?: { mint: string; held: string; paid: string; sending: boolean; pair?: { symbol: string; decimals: number } | null; min?: string }[];
 };
-type Status = { tone: "busy" | "done" | "failed"; text: string; href: string | null } | null;
 
 const PROBLEMS: Record<string, string> = {
   closed: "Signing in isn't open here right now.",
@@ -42,7 +41,7 @@ export function useCurveClaim() {
   const [wallet, setWallet] = useState("");
   const [walletError, setWalletError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState<Status>(null);
+  const [status, setStatus] = useState<ActionStatus>(null);
 
   const read = useCallback(async () => {
     try {
@@ -124,8 +123,8 @@ export function useCurveClaim() {
     const unitAt = (mint: string) => list.find((c) => c.mint === mint)?.unit ?? (board.get(mint)?.pair ? pairUnit(board.get(mint)!.pair!) : SOL_UNIT);
     const coins = list.map((c) => ({ mint: c.mint, ...coin(c.mint), href: coinHref(c.mint), waiting: unitText(BigInt(c.held), c.unit), sent: unitText(BigInt(c.paid), c.unit), sending: c.sending }));
     const ready = list.filter((c) => !c.sending && BigInt(c.held) >= c.least).map((c) => ({ amount: BigInt(c.held), unit: c.unit }));
-    const waiting = sums(list.map((c) => ({ amount: BigInt(c.held), unit: c.unit })));
-    const sent = sums(list.map((c) => ({ amount: BigInt(c.paid), unit: c.unit })));
+    const waiting = sumsText(list.map((c) => ({ amount: BigInt(c.held), unit: c.unit })));
+    const sent = sumsText(list.map((c) => ({ amount: BigInt(c.paid), unit: c.unit })));
     const paired = list.find((c) => c.pair);
     const nowMs = Date.now();
     const typed = wallet.trim();
@@ -142,7 +141,7 @@ export function useCurveClaim() {
       walletPlaceholder: "Your wallet address",
       walletError: walletError ?? (typed.length >= 32 && !ADDRESS.test(typed) ? "That isn't a wallet address." : null),
       canClaim: !!account && !busy && ready.length > 0 && ADDRESS.test(typed),
-      claimLabel: busy ? "Sending…" : ready.length ? `Claim ${sums(ready)}` : "Nothing to claim yet",
+      claimLabel: busy ? "Sending…" : ready.length ? `Claim ${sumsText(ready)}` : "Nothing to claim yet",
       claimNote: `Sent within a minute, less two network fees. From ${F.sol(min)} a coin${paired ? `, ${unitText(paired.least, paired.unit)} on a ${paired.unit.symbol} coin` : ""}.`,
       status,
       payments: (answer?.payments ?? []).map((p, i) => {

@@ -22,10 +22,8 @@ import {
   type Instruction,
   type KeyPairSigner,
 } from "@solana/kit";
-import { untilConfirmed } from "@/server/curve";
-import { sleep } from "@/server/curveHistory";
 import { curveDataDir, curveOn, env } from "@/server/env";
-import { ApiError } from "@/server/http";
+import { ApiError, sleep, untilConfirmed } from "@/server/http";
 import { SIGNATURE_FEE } from "../lib/curve/relay";
 
 export const FAUCET_LAMPORTS = 100_000_000n;

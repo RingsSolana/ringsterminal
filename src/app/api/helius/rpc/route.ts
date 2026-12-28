@@ -1,7 +1,7 @@
 // Solana JSON-RPC proxy: the browser never sees the Helius key.
 import { BoundedMap } from "@/server/bounded";
 import { env } from "@/server/env";
-import { ApiError, clientIp, handle, warnEvery } from "@/server/http";
+import { ApiError, clientIp, handle, sleep, warnEvery } from "@/server/http";
 
 // getProgramAccountsV2 is helius' paged version of the same whole-program scan. neither our code nor the SDK sends it
 const BLOCKED = new Set(["getProgramAccounts", "getProgramAccountsV2", "getLargestAccounts", "requestAirdrop"]);
@@ -195,7 +195,7 @@ const behindReply = (slot: number): Upstream => ({
 async function registryAt(commitment: string, min: number, local: boolean): Promise<Scan> {
   const k = scanEntry(commitment);
   const scan = async () => {
-    await new Promise((r) => setTimeout(r, Math.max(0, k.at + SCAN_PAUSE_MS - Date.now())));
+    await sleep(Math.max(0, k.at + SCAN_PAUSE_MS - Date.now()));
     return readRegistry(commitment);
   };
   for (let tries = 1; ; tries++) {

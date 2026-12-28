@@ -17,8 +17,8 @@ import {
 import { SOL_MINT } from "@heliuslabs/spr";
 import "./curve-devnet-id.mjs";
 import {
-  CREATOR, HOLDERS, KEY_MESSAGE, PAYOUT_RECORDS, REFILL_SOL, REWARDS_BPS, RingWallet, claimCreatorIx, claimEvent, closeCurveIx, closedEvent, createCost,
-  createIx, createdEvent, curveAccounts, feeFor, payoutChain, readStake, refillIx, refilledEvent,
+  CREATOR, HOLDERS, KEY_MESSAGE, PAYOUT_RECORDS, REFILL_SOL, REWARDS_BPS, RingWallet, SIGNATURE_FEE, claimCreatorIx, claimEvent, closeCurveIx, closedEvent,
+  createCost, createIx, createdEvent, curveAccounts, feeFor, payoutChain, readStake, refillIx, refilledEvent,
   relayCost, rewardsEvent, rewardsPart, stakeAddress, stakeEvent, stakeRent, tradingAt, unstakeEvent,
 } from "./curve-ring.mjs";
 import { fund } from "./curve-fund.mjs";
@@ -26,7 +26,7 @@ import { cut, emptied, png, short, sleep, sol } from "./curve-bits.mjs";
 import { deployerSigner, historyOf, keyRelayer, notRefused, onCrash, relayKit, serviceApi, serviceClient, serviceConfig, settled, transfer } from "./curve-e2e.mjs";
 
 const ORIGIN = process.argv[2] ?? "http://127.0.0.1:3101";
-const KEY_SEND = 10_000n;
+const KEY_SEND = 2n * SIGNATURE_FEE;
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 const b64 = (b) => Buffer.from(b).toString("base64");
 const fail = (what) => {

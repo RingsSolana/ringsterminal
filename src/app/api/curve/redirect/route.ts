@@ -1,7 +1,7 @@
 // the create form's questions about a coin's rewards payee: which kinds are open, can this wallet be paid, which
 // GitHub/X account a handle belongs to. POST hands out the claim key a coin about to be made names for one of them
 import { SOCIAL_NAME, handleOf, isRedirectKind } from "@/lib/curve/redirect";
-import { assertPayable, registerRedirect, redirectTerms, redirectsOn } from "@/server/curveRedirect";
+import { assertPayable, registerRedirect, redirectTerms, redirectsClosed, redirectsOn } from "@/server/curveRedirect";
 import { accountNamed, socialsOn } from "@/server/curveSocial";
 import { ApiError, clientIp, curveBody, handle, json, rateLimit } from "@/server/http";
 import { otherSite } from "@/server/sameSite";
@@ -14,7 +14,7 @@ export const GET = (req: Request) =>
     rateLimit(`curve-redirect:${ip}`, 90, 600_000);
     const kind = q.get("kind");
     if (kind === null) return json(redirectsOn() ? { kinds: ["wallet", ...socialsOn()], pays: redirectTerms() } : { kinds: [] });
-    if (!redirectsOn()) throw new ApiError(404, "Sending a coin's rewards to someone else isn't open here yet.");
+    if (!redirectsOn()) throw redirectsClosed();
     if (!isRedirectKind(kind)) throw new ApiError(400, "Unknown kind.");
     const text = (q.get("name") ?? "").trim().slice(0, 200);
     if (kind === "wallet") {

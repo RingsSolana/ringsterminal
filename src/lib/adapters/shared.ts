@@ -6,7 +6,7 @@ import * as F from "@/lib/format";
 import * as ring from "@/lib/curve/ring.mjs";
 import * as pairs from "@/lib/curve/pairs.mjs";
 import type { Reserves } from "@/lib/curve/ring.mjs";
-import { NEW_CURVE } from "@/lib/curve/member";
+import { errorText, NEW_CURVE } from "@/lib/curve/member";
 import type { RedirectPaid } from "@/lib/curve/redirect";
 import type { CoinRow } from "@/server/curve";
 import { usePoll } from "@/lib/hooks";
@@ -44,7 +44,7 @@ export const unitShort = (v: string | bigint, u: Unit) => `${F.compact(inUnit(v,
 export const unitMoney = (v: string | bigint, u: Unit) => (u.usd ? F.usd(inUnit(v, u) * u.usd) : unitShort(v, u));
 export const unitText = (v: string | bigint, u: Unit, max = 6) => `${F.amount(inUnit(v, u), max)} ${u.symbol}`;
 // amounts in more than one coin, each coin's added up: "0.0012 SOL · 1.5 USDC"
-export function sums(list: { amount: bigint; unit: Unit }[]) {
+export function sumsText(list: { amount: bigint; unit: Unit }[]) {
   const by = new Map<string, { unit: Unit; amount: bigint }>();
   for (const x of list) by.set(x.unit.symbol, { unit: x.unit, amount: (by.get(x.unit.symbol)?.amount ?? 0n) + x.amount });
   const shown = [...by.values()].filter((t) => t.amount > 0n);
@@ -154,3 +154,25 @@ export const cutAddress = (a: string) => `${a.slice(0, 4)}…${a.slice(-4)}`;
 export const copyText = (v: string) => void navigator.clipboard?.writeText(v).catch(() => {});
 // PayTerms.every, in minutes
 export const everyText = (minutes: number) => (minutes === 60 ? "hour" : `${minutes} minutes`);
+
+// the status line under a card's buttons, href links the action's tx
+export type ActionStatus = { tone: "busy" | "done" | "failed"; text: string; href: string | null } | null;
+// one action on a rewards card: busy on key + its status, the action's own end status (or the error's), then done()
+// runs wether it landed or not
+export async function runAction(
+  o: { setBusy: (key: string | null) => void; setStatus: (s: ActionStatus) => void; done: () => void },
+  key: string,
+  text: string,
+  work: () => Promise<NonNullable<ActionStatus>>,
+) {
+  o.setBusy(key);
+  o.setStatus({ tone: "busy", text, href: null });
+  try {
+    o.setStatus(await work());
+  } catch (e) {
+    o.setStatus({ tone: "failed", text: errorText(e), href: null });
+  } finally {
+    o.setBusy(null);
+    o.done();
+  }
+}

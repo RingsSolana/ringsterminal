@@ -4,10 +4,10 @@ import { feeText } from "@/lib/curve/opening";
 import { redirectWords, type Redirect } from "@/lib/curve/redirect";
 
 // the kind byte the curve stores -> RewardsTo
-const TO: [ring.RewardsKind, ring.RewardsTo][] = [[ring.HOLDERS, "holders"], [ring.CREATOR, "creator"], [ring.FLOOR, "floor"], [ring.LOANS, "loans"]];
-export const rewardsTo = (kind: number | null | undefined): ring.RewardsTo | null => TO.find(([k]) => k === kind)?.[1] ?? null;
+const TO = Object.entries(ring.KINDS) as [ring.RewardsTo, ring.RewardsKind][];
+export const rewardsTo = (kind: number | null | undefined): ring.RewardsTo | null => TO.find(([, k]) => k === kind)?.[0] ?? null;
 // and back to the byte, for a coin that's being made
-export const kindByte = (to: ring.RewardsTo | null) => TO.find(([, t]) => t === to)?.[0] ?? null;
+export const kindByte = (to: ring.RewardsTo | null) => TO.find(([t]) => t === to)?.[1] ?? null;
 
 // where a creator coin sends its part instead: the account, or plain words while none is picked yet
 type Instead = Redirect | string | null | undefined;

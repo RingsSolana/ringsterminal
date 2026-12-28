@@ -7,7 +7,7 @@
 import { getAddressDecoder, getBase64EncodedWireTransaction, getSignatureFromTransaction } from "@solana/kit";
 import "./curve-devnet-id.mjs";
 import { CONFIG, CURVE, TOKEN, closeCurveIx, closedEvent, curveAccounts } from "./curve-ring.mjs";
-import { sol } from "./curve-bits.mjs";
+import { confirmedStatus, short, sol } from "./curve-bits.mjs";
 import { deployerSigner, devnetRpc, heliusKey, signedTx } from "./curve-e2e.mjs";
 
 const { KEY, hide } = heliusKey();
@@ -17,7 +17,6 @@ const check = process.argv.includes("--check");
 const only = process.argv.slice(2).filter((a) => !a.startsWith("--"));
 
 const log = (...a) => console.log(...a.map(hide));
-const short = (a) => `${a.slice(0, 4)}…${a.slice(-4)}`;
 const json = (v) => JSON.stringify(v, (_, x) => (typeof x === "bigint" ? String(x) : x));
 const dec = getAddressDecoder();
 const owned = () => rpc.getProgramAccounts(CURVE, { encoding: "base64", commitment: "confirmed" }).send();
@@ -54,16 +53,10 @@ async function signed(mint) {
 async function land(tx) {
   const sig = getSignatureFromTransaction(tx);
   await rpc.sendTransaction(getBase64EncodedWireTransaction(tx), { encoding: "base64", preflightCommitment: "confirmed" }).send();
-  for (let i = 0; i < 120; i++) {
-    const st = (await rpc.getSignatureStatuses([sig]).send()).value[0];
-    if (st?.confirmationStatus === "confirmed" || st?.confirmationStatus === "finalized") {
-      if (st.err) throw new Error(`${sig} failed: ${json(st.err)}`);
-      const t = await rpc.getTransaction(sig, { encoding: "json", maxSupportedTransactionVersion: 0, commitment: "confirmed" }).send();
-      return { sig, logs: t.meta.logMessages ?? [], fee: BigInt(t.meta.fee) };
-    }
-    await new Promise((r) => setTimeout(r, 500));
-  }
-  throw new Error(`not confirmed: ${sig}`);
+  const st = await confirmedStatus(rpc, sig);
+  if (st.err) throw new Error(`${sig} failed: ${json(st.err)}`);
+  const t = await rpc.getTransaction(sig, { encoding: "json", maxSupportedTransactionVersion: 0, commitment: "confirmed" }).send();
+  return { sig, logs: t.meta.logMessages ?? [] };
 }
 
 let paid = 0n;

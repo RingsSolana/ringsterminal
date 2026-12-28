@@ -174,7 +174,11 @@ const newAhead = (proofs: (BuyProof | SellProof)[], expiry: number): Ahead => ({
 export const relay = (ix: Ix, { mintSeed, ms, extra }: { mintSeed?: Uint8Array; ms?: number; extra?: RelayRecords } = {}) =>
   api<Landed>("/api/curve/relay", { ix: wireIx(ix), ...(mintSeed ? { mintSeed: b64(mintSeed) } : {}), ...extra }, ms);
 
-export const CLAIM_FLOOR = 2n * KEY_SEND_FEE; // claiming this much or less isn't worth the send
+const CLAIM_FLOOR = 2n * KEY_SEND_FEE; // claiming this much or less isn't worth the send
+// CLAIM_FLOOR for a coin, what claim() refuses at or under: a pair coin's is twice the relay fee in the pair coin, at
+// its pool's price, so null until that pool is read
+export const claimFloor = (pairMint: Address | null | undefined, pool: Pool | null | undefined) =>
+  !pairMint ? CLAIM_FLOOR : pool ? 2n * pairs.feeInPair(pool, pairMint, KEY_SEND_FEE) : null;
 
 // Sends an ix signed by a stake or creator key (`seed`). The tx is compiled here exactly like the server does it
 // (keySignedTx) and signed, the relayer adds its own signature there. Retried once if the relayer's node doesn't know
@@ -212,7 +216,8 @@ async function insist<T>(ask: (failed: number) => Promise<T>): Promise<T> {
       return await ask(failed);
     } catch (e) {
       const { status, wait } = e instanceof CurveError ? e : { status: 0, wait: 0 };
-      if (wait ? ++waited > 10 : (status > 0 && status < 500) || ++failed > 2) throw e;
+      if (!wait && status > 0 && status < 500) throw e;
+      if (wait ? ++waited > 10 : ++failed > 2) throw e;
       await pause(1_000 * (wait || failed));
     }
   }
@@ -358,6 +363,23 @@ type Booking<P> = {
   exit?: boolean; // exits can be sent by anyone who sees them, not just the relayer
 };
 
+// a buy's or a sell's note, the same for a SOL coin and a pair coin. traded: what each piece did at the curve, their
+// landed() fills it in once the logs are read
+function buyNotes(text: string, mint: Address) {
+  const traded = new Map<BuyPiece, ReturnType<typeof atCurve>>();
+  const noteOf = (p: BuyPiece, sig: string, sol?: bigint): Omit<Activity, "at"> => ({
+    kind: "buy", text, amount: (p.spend + p.relayFee).toString(), sig, mint, sol: String(sol ?? p.spend + p.relayFee), ...(sol === undefined ? {} : traded.get(p)),
+  });
+  return { traded, noteOf };
+}
+function sellNotes(text: string, mint: Address) {
+  const traded = new Map<SellPiece, ReturnType<typeof atCurve>>();
+  const noteOf = (p: SellPiece, sig: string, sol?: bigint): Omit<Activity, "at"> => ({
+    kind: "sell", text, amount: p.tokens.toString(), sig, mint, ...(sol === undefined ? {} : { sol: sol.toString(), ...traded.get(p) }),
+  });
+  return { traded, noteOf };
+}
+
 let warmedAt = 0; // last time this page checked the prover's enclave
 
 const keySlot = () => `curve:${keyHostOf(location.host)}`;
@@ -425,7 +447,7 @@ export class MemberRing {
   private stale = false; // the record misses something until it's rebuilt
   private rebuilding?: ReturnType<ring.RingWallet["scan"]>;
   private reading: Promise<unknown> = Promise.resolve(); // one history read at a time
-  private tabs?: BroadcastChannel; // undefined while no page uses this ring (see listen)
+  private tabs?: BroadcastChannel; // undefined while no page uses this ring (see attach)
   // newest slot a piece of ours landed in, the next trade reads reserves from there on
   private landedSlot = 0;
   // ahead trades by planId, and the buttons wanted (keepAhead)
@@ -739,8 +761,9 @@ export class MemberRing {
     this.notifyChange();
   }
 
-  // the page uses the ring until it calls the returned fn: hears the other tabs and moves the SOL in
-  listen(): () => void {
+  // A page has the ring until it calls the returned fn: the ring hears the other tabs meanwhile, and its background
+  // SOL move-ins (joinUp) only run while a page has it.
+  attach(): () => void {
     const tabs = new BroadcastChannel("rings:curve");
     tabs.onmessage = (e: MessageEvent<Told>) => void this.hear(e.data);
     this.tabs = tabs;
@@ -1121,13 +1144,16 @@ export class MemberRing {
     return undefined;
   }
 
-  // The coin's accounts, plus its reserves read while the payments get proved (only the min outs need them). Read from
-  // our last landed slot on, which a lagging node wouldn't show yet; if it's still behind after that, read as is.
-  private async coin(mint: Address) {
+  // the coin read from our last landed slot on, which a lagging node wouldn't show yet. if it's still behind after
+  // that, read as is
+  private readLanded(mint: Address) {
     const from = this.landedSlot || undefined;
-    const reserves = readCoin(this.client, mint, from)
-      .catch((e) => (from ? readCoin(this.client, mint) : Promise.reject(e)))
-      .then((x) => x.r);
+    return readCoin(this.client, mint, from).catch((e) => (from ? readCoin(this.client, mint) : Promise.reject(e)));
+  }
+
+  // The coin's accounts, plus its reserves (readLanded) read while the payments get proved, only the min outs need them
+  private async coin(mint: Address) {
+    const reserves = this.readLanded(mint).then((x) => x.r);
     reserves.catch(() => {});
     return { c: await ring.curveAccounts(mint), reserves };
   }
@@ -1140,9 +1166,7 @@ export class MemberRing {
 
   // a pair coin's accounts and reserves (read like coin()'s) and its pair's pool
   private async pairCoin(mint: Address, pairMint: Address) {
-    const from = this.landedSlot || undefined;
-    const read = readCoin(this.client, mint, from).catch((e) => (from ? readCoin(this.client, mint) : Promise.reject(e)));
-    const [{ c, r }, pool] = await Promise.all([read, readPairPool(this.client, pairMint)]);
+    const [{ c, r }, pool] = await Promise.all([this.readLanded(mint), readPairPool(this.client, pairMint)]);
     return { c, r, pool };
   }
 
@@ -1299,7 +1323,7 @@ export class MemberRing {
         const proofs = (a?.proofs ?? fresh) as BuyProof[];
         const finish = (i: number) => async (pay: Payment) => this.w.buyPiece(c, proofs, i, pay, { reserves: beforeBuy(await reserves, this.chainNow()), relayer, slippageBps });
         const pieces = this.piecesOf(proofs, a, finish, onPiece);
-        const traded = new Map<BuyPiece, ReturnType<typeof atCurve>>();
+        const { traded, noteOf } = buyNotes(text, mint);
         return this.send<BuyPiece>(
           pieces,
           {
@@ -1308,10 +1332,7 @@ export class MemberRing {
               traded.set(p, atCurve(ev));
               return ev.sol + p.relayFee;
             },
-            noteOf: (p, sig, sol) => ({
-              kind: "buy", text, amount: (p.spend + p.relayFee).toString(), sig, mint, sol: String(sol ?? p.spend + p.relayFee),
-              ...(sol === undefined ? {} : traded.get(p)),
-            }),
+            noteOf,
           },
           onPiece,
         );
@@ -1322,7 +1343,7 @@ export class MemberRing {
 
   // Sells about `tokens` (exactly that if it's all the ring holds, see sellPlan), one sell per piece, each sent once
   // proved. The SOL comes back into the ring. near = reserves the caller already has, so the plan doesn't wait on the
-  // fresh read.
+  // fresh read (a pair coin's plan waits for its own read, near isn't used there).
   sell(mint: Address, tokens: bigint, slippageBps: bigint, text: string, onPiece?: (u: PieceUpdate) => void, near?: Reserves) {
     return this.trade(async () => {
       this.assertCanPay(mint, tokens);
@@ -1336,7 +1357,7 @@ export class MemberRing {
         const proofs = (a?.proofs ?? (await this.w.sellProofs({ c, plan, relayer }))) as SellProof[];
         const finish = (i: number) => async (pay: Payment) => this.w.sellPiece(c, proofs, i, pay, { reserves: await this.selling(reserves), relayer, slippageBps });
         const pieces = this.piecesOf(proofs, a, finish, onPiece);
-        const traded = new Map<SellPiece, ReturnType<typeof atCurve>>();
+        const { traded, noteOf } = sellNotes(text, mint);
         return this.send<SellPiece>(
           pieces,
           {
@@ -1345,7 +1366,7 @@ export class MemberRing {
               traded.set(p, atCurve(ev));
               return ev.sol - ev.relayFee;
             },
-            noteOf: (p, sig, sol) => ({ kind: "sell", text, amount: p.tokens.toString(), sig, mint, ...(sol === undefined ? {} : { sol: sol.toString(), ...traded.get(p) }) }),
+            noteOf,
           },
           onPiece,
         );
@@ -1361,7 +1382,7 @@ export class MemberRing {
     const relayer = this.cfg.relayer;
     const proofs = await pairs.pairBuyProofs(this.w, { c, amount, relayer, pool, slippageBps });
     const finish = (i: number) => (pay: Payment) => pairs.pairBuyPiece(this.w, c, proofs, i, pay, { reserves: beforeBuy(r, this.chainNow()), relayer, slippageBps });
-    const traded = new Map<BuyPiece, ReturnType<typeof atCurve>>();
+    const { traded, noteOf } = buyNotes(text, mint);
     return this.send<BuyPiece>(
       this.piecesOf(proofs, undefined, finish, onPiece),
       {
@@ -1370,9 +1391,7 @@ export class MemberRing {
           traded.set(p, atCurve(pairs.pairBought(this.w, p, logs, mint, pairMint)));
           return p.spend + p.relayFee;
         },
-        noteOf: (p, sig, sol) => ({
-          kind: "buy", text, amount: (p.spend + p.relayFee).toString(), sig, mint, sol: String(sol ?? p.spend + p.relayFee), ...(sol === undefined ? {} : traded.get(p)),
-        }),
+        noteOf,
       },
       onPiece,
     );
@@ -1385,7 +1404,7 @@ export class MemberRing {
     const curve = beforeSell(r, this.chainNow());
     const plan = await pairs.pairSellPlan(this.w, mint, amount, curve, pool, pairMint);
     const proofs = await pairs.pairSellProofs(this.w, { c, plan, relayer, curve, pool, slippageBps });
-    const traded = new Map<SellPiece, ReturnType<typeof atCurve>>();
+    const { traded, noteOf } = sellNotes(text, mint);
     return this.send<SellPiece>(
       this.piecesOf(proofs, undefined, (i) => (pay) => pairs.pairSellPiece(this.w, c, proofs, i, pay, { relayer, slippageBps }), onPiece),
       {
@@ -1394,7 +1413,7 @@ export class MemberRing {
           traded.set(p, atCurve(ev));
           return ev.swapped ? ev.swapped.sol - ev.relayFee : undefined;
         },
-        noteOf: (p, sig, sol) => ({ kind: "sell", text, amount: p.tokens.toString(), sig, mint, ...(sol === undefined ? {} : { sol: sol.toString(), ...traded.get(p) }) }),
+        noteOf,
       },
       onPiece,
     );
@@ -1413,11 +1432,13 @@ export class MemberRing {
         pairMint ? readPairPool(this.client, pairMint) : undefined,
         pairMint ? ring.tokenAccount(relayer, pairMint) : undefined,
       ]);
+      // null for a SOL coin. the pool and the relayer's acct get read exactly when there's a pair mint
+      const pair = pairMint && pool && relayerPair ? { mint: pairMint, pool, relayerPair } : null;
       const go = async (amount: bigint, onPiece: (u: PieceUpdate) => void) => {
-        const plan = pool && pairMint ? await pairs.pairHandInPlan(this.w, mint, amount, floor, pool, pairMint) : await this.w.handInPlan(mint, amount, floor);
-        const proofs = pool ? await pairs.pairHandInProofs(this.w, { c, plan, relayer, pool }) : await this.w.handInProofs({ c, plan, relayer });
+        const plan = pair ? await pairs.pairHandInPlan(this.w, mint, amount, floor, pair.pool, pair.mint) : await this.w.handInPlan(mint, amount, floor);
+        const proofs = pair ? await pairs.pairHandInProofs(this.w, { c, plan, relayer, pool: pair.pool }) : await this.w.handInProofs({ c, plan, relayer });
         const piece = (i: number) => (pay: Payment) =>
-          relayerPair ? pairs.pairHandInPiece(this.w, c, proofs, i, pay, { floor, relayer, relayerPair }) : this.w.handInPiece(c, proofs, i, pay, { floor, relayer });
+          pair ? pairs.pairHandInPiece(this.w, c, proofs, i, pay, { floor, relayer, relayerPair: pair.relayerPair }) : this.w.handInPiece(c, proofs, i, pay, { floor, relayer });
         const pieces = this.piecesOf(proofs, undefined, piece, onPiece);
         const got = new Map<HandInPiece, HandedInEvent>();
         return this.send<HandInPiece>(
@@ -1445,11 +1466,16 @@ export class MemberRing {
   async handInPieces(mint: Address, amount: bigint, floor: Floor): Promise<{ count: number; relayFees: bigint; amount: bigint }> {
     if (amount <= 0n || amount > this.w.balance(mint)) return { count: 0, relayFees: 0n, amount: 0n };
     const pairMint = await this.pairOf(mint);
-    const pool = pairMint ? await readPairPool(this.client, pairMint) : undefined;
-    const plan = pool && pairMint ? await pairs.pairHandInPlan(this.w, mint, amount, floor, pool, pairMint) : await this.w.handInPlan(mint, amount, floor);
+    const pair = pairMint ? { mint: pairMint, pool: await readPairPool(this.client, pairMint) } : null;
+    const plan = pair ? await pairs.pairHandInPlan(this.w, mint, amount, floor, pair.pool, pair.mint) : await this.w.handInPlan(mint, amount, floor);
     const fee = await this.w.tradeFee();
-    const each = pool && pairMint ? pairs.feeInPair(pool, pairMint, fee) : fee;
+    const each = pair ? pairs.feeInPair(pair.pool, pair.mint, fee) : fee;
     return { count: plan.length, relayFees: each * BigInt(plan.length), amount: plan.reduce((s, p) => s + p.amount, 0n) };
+  }
+
+  // an exit settles from its payment alone, its logs aren't read. mint: a pair coin's exit
+  private exitBooking(text: string, mint?: Address): Booking<ExitPiece> {
+    return { landed: (p) => void this.w.exited(p), noteOf: (p, sig) => ({ kind: "exit", text, amount: p.amount.toString(), sig, ...(mint ? { mint } : {}) }), logs: false, exit: true };
   }
 
   // lamports out to the wallet `to`, one exit per piece. kept = what stays in the ring, too small for its fee. A small
@@ -1463,8 +1489,7 @@ export class MemberRing {
       const pieces = await this.w.exitPieces({ to, amount: lamports, relayer: this.cfg.relayer });
       const report = (u: PieceUpdate) => onPiece?.({ ...u, amount: pieces[u.n].amount });
       pieces.forEach((_, n) => report({ n, state: "proving" }));
-      const noteOf = (p: ExitPiece, sig: string) => ({ kind: "exit" as const, text, amount: p.amount.toString(), sig });
-      const booking: Booking<ExitPiece> = { landed: (p) => void this.w.exited(p), noteOf, logs: false, exit: true };
+      const booking = this.exitBooking(text);
       const res = await this.send<ExitPiece>(pieces, booking, report);
       if (res.landed.length) {
         for (const f of [...res.refused]) {
@@ -1494,12 +1519,7 @@ export class MemberRing {
       const pieces = await pairs.pairExitPieces(this.w, { to, amount, relayer: this.cfg.relayer, mint, pool, open: !had });
       const report = (u: PieceUpdate) => onPiece?.({ ...u, amount: pieces[u.n].amount });
       pieces.forEach((_, n) => report({ n, state: "proving" }));
-      const booking: Booking<ExitPiece> = {
-        landed: (p) => void this.w.exited(p),
-        noteOf: (p, sig) => ({ kind: "exit", text, amount: p.amount.toString(), sig, mint }),
-        logs: false,
-        exit: true,
-      };
+      const booking = this.exitBooking(text, mint);
       const kept = amount - pieces.reduce((s, p) => s + p.amount, 0n);
       if (had || pieces.length < 2) return { ...(await this.send<ExitPiece>(pieces, booking, report)), kept };
       const res = await this.send<ExitPiece>(pieces.slice(0, 1), booking, report);
@@ -1720,12 +1740,7 @@ export class MemberRing {
     this.assertCanPay(SOL_MINT, amount);
     const pieces = this.onePaymentCovers(amount) ? await this.w.exitPieces({ to: plan.address, amount, relayer: this.cfg.relayer }) : [];
     if (pieces.length !== 1) throw new CurveError("Your ring doesn't hold enough SOL for this.", 400, {});
-    const booking: Booking<ExitPiece> = {
-      landed: (p) => void this.w.exited(p),
-      noteOf: (p, sig) => ({ kind: "exit", text: stake ? "Into a stake, back when it ends" : "Into a loan, back when it's paid back", amount: p.amount.toString(), sig }),
-      logs: false,
-      exit: true,
-    };
+    const booking = this.exitBooking(stake ? "Into a stake, back when it ends" : "Into a loan, back when it's paid back");
     return this.send<ExitPiece>(pieces, booking, (u) => onPiece?.({ ...u, step: "sol" }));
   }
 
@@ -1759,16 +1774,16 @@ export class MemberRing {
   }
 
   // claims mint's creator rewards into the ring, minus the relayer's fee. only if the coin names this ring's key
-  claim(mint: Address, text: string): Promise<{ sig: string; sol: bigint | null }> {
+  claim(mint: Address, text: string): Promise<{ sig: string; amount: bigint | null }> {
     return this.trade(async () => {
       const cr = this.w.creators.get(mint);
       if (!cr) throw new CurveError("This coin's rewards aren't yours.", 400, {});
       const pairMint = await this.pairOf(mint);
       const [{ c, r }, pool] = await Promise.all([readCoin(this.client, mint), pairMint ? readPairPool(this.client, pairMint) : undefined]);
       const held = r.rewards?.held ?? 0n;
-      // a pair coin's are in the pair coin, and so is the relay fee
+      // a pair coin's are in the pair coin, and so is the relay fee. its pool was just read, so there's a floor
       const relayFee = pool && pairMint ? pairs.feeInPair(pool, pairMint, KEY_SEND_FEE) : KEY_SEND_FEE;
-      if (!r.rewards || held <= 2n * relayFee) throw new CurveError("Nothing to claim yet.", 400, {});
+      if (!r.rewards || held <= claimFloor(pairMint, pool)!) throw new CurveError("Nothing to claim yet.", 400, {});
       const index = r.rewards.claims;
       const relayerPair = pairMint ? await ring.tokenAccount(this.cfg.relayer, pairMint) : undefined;
       const ix = this.w.claimIx(c, cr, { relayer: this.cfg.relayer, relayFee, index, relayerPair });
@@ -1778,7 +1793,7 @@ export class MemberRing {
       if (ev) this.tell(l.sig, l.slot, [], this.w.claimed(cr, ev, l.sig, index, pairMint ?? undefined));
       this.note({ kind: "claim", text, amount: (ev?.amount ?? held - relayFee).toString(), sig: l.sig, mint });
       this.notifyChange();
-      return { sig: l.sig, sol: ev?.amount ?? null };
+      return { sig: l.sig, amount: ev?.amount ?? null };
     });
   }
 

@@ -61,7 +61,7 @@ const PAGE = 48;
 const FEES = { plain: feeText(ring.FEE_BPS), rewards: feeText(ring.feeFor("holders")) };
 // who the card says gets the rewards: a redirect takes the creator's place. bps is the fee right now. while an
 // opening fee runs, everything above Rings' 0.8% is theirs
-const rewardsOf = ({ rewards, redirect, feeBps }: ApiCoin, bps: number) => {
+const earnerOf = ({ rewards, redirect, feeBps }: ApiCoin, bps: number) => {
   if (!rewards) return null;
   const part = feeText(Math.max(bps, feeBps) - ring.FEE_BPS);
   if (rewards === "holders") return { kind: "stakers", part, name: "stakers", avatar: null };
@@ -99,7 +99,7 @@ export function useCurveBoard() {
         isNew: inTab(c, "new"),
         heat: busiest ? Math.sqrt(worthOf(c, c.volume24h, rate) / busiest) : 0,
         opening: bps > c.feeBps ? { now: feeText(bps), own: feeText(c.feeBps) } : null,
-        rewards: rewardsOf(c, bps),
+        rewards: earnerOf(c, bps),
         floor: c.floor ? `Floor ${unitShort(c.floor.held, unitOf(c.pair, null))}` : null,
         pot: c.loans ? `Pot ${unitShort(c.loans.pot, unitOf(c.pair, null))}` : null,
       };

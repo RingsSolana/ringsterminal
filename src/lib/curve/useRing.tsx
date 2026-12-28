@@ -109,8 +109,9 @@ export function CurveRingProvider({ children }: { children: ReactNode }) {
     };
   }, [ring, touch]);
 
-  // other tabs right away, other devices by polling while the page is visible
-  useEffect(() => ring?.listen(), [ring]);
+  // attached, the ring hears other tabs right away and moves its stray SOL in the background. other devices: polled
+  // while the page is visible
+  useEffect(() => ring?.attach(), [ring]);
   const catchUp = useCallback(() => {
     if (document.visibilityState === "visible") ring?.catchUp().catch(() => {});
   }, [ring]);

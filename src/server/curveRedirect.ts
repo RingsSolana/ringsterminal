@@ -18,7 +18,7 @@ import { tell } from "@/server/curvePurse";
 import { accountNamed, keepPicture, knownPicture, refreshHandles } from "@/server/curveSocial";
 import { query } from "@/server/db";
 import { curveOn, env } from "@/server/env";
-import { ApiError, warnEvery } from "@/server/http";
+import { ApiError, sleep, warnEvery } from "@/server/http";
 import { isSanctioned } from "@/server/screening";
 import { KEY_SEND_FEE, keySignedField, wireIx, type RelayExtras } from "../lib/curve/relay";
 
@@ -44,9 +44,8 @@ export const redirectsOn = () => curveOn() && !!process.env.RINGS_CURVE_REDIRECT
 // for the pages: a wallet's minimum, the round in minutes, and an account's minimum claim
 export const redirectTerms = () => ({ min: String(payMin()), every: roundMs() / 60_000, claimMin: String(CLAIM_MIN) });
 export type PayTerms = ReturnType<typeof redirectTerms>;
-function off(): never {
-  throw new ApiError(404, "Sending a coin's rewards to someone else isn't open here yet.");
-}
+// the 404 while redirects are off, the redirect route answers it too
+export const redirectsClosed = () => new ApiError(404, "Sending a coin's rewards to someone else isn't open here yet.");
 
 // what a coin's share is in: undefined = SOL, else its pair, null for a pair this server doesn't trade
 const pairOfShare = (rw: { pair?: string }) => (rw.pair ? (pairs.pairOn(env().network, rw.pair) ?? null) : undefined);
@@ -66,7 +65,7 @@ const slots = globalThis as {
 
 // our ring for these claims, every key in it comes from the secret alone
 function redirectRing(): Promise<Wallet> {
-  if (!redirectsOn()) off();
+  if (!redirectsOn()) throw redirectsClosed();
   slots.__ringsCurveRedirect ??= (async () => {
     const hex = readFileSync(resolve(/* turbopackIgnore: true */ process.env.RINGS_CURVE_REDIRECT_KEY!.trim()), "utf8").trim();
     if (!/^[0-9a-f]{64}$/i.test(hex)) throw new Error("RINGS_CURVE_REDIRECT_KEY doesn't hold 32 bytes in hex");
@@ -82,9 +81,9 @@ function redirectRing(): Promise<Wallet> {
 }
 
 // names the claim key of one coin + payee pairing, and the notes its claims make
-const claimId = (mint: string, to: Pick<Redirect, "kind" | "id">) => `redirect:${mint}:${to.kind}:${to.id}`;
+const claimId = (mint: string, to: { kind: string; id: string }) => `redirect:${mint}:${to.kind}:${to.id}`;
 // claim rows keep the payee as owner = "kind:id"
-const ownerTo = (owner: string) => ({ kind: owner.slice(0, owner.indexOf(":")) as Redirect["kind"], id: owner.slice(owner.indexOf(":") + 1) });
+const ownerTo = (owner: string) => ({ kind: owner.slice(0, owner.indexOf(":")), id: owner.slice(owner.indexOf(":") + 1) });
 const keyFor = async (mint: string, to: Pick<Redirect, "kind" | "id">) => (await redirectRing()).signKey(claimId(mint, to)).address;
 
 // ------------------------------------------------------------------ tables ----
@@ -188,7 +187,7 @@ export async function checkTarget(ask: unknown, ip: string | null): Promise<Redi
 // the claim key a coin about to be made should name for `ask`, stored with who it pays. nothing is paid unless the
 // coin, once made, really names this key
 export async function registerRedirect(mint: unknown, ask: unknown) {
-  if (!redirectsOn()) off();
+  if (!redirectsOn()) throw redirectsClosed();
   if (typeof mint !== "string" || !ADDRESS.test(mint) || !isAddress(mint)) throw new ApiError(400, "Bad mint.");
   if ((await curveCreatorKeys()).has(mint)) throw new ApiError(409, "That coin is made already.");
   const to = await checkTarget(ask, null);
@@ -224,7 +223,8 @@ function readEvery() {
   return fresh.size ? 3_000 : 20_000;
 }
 const pictureAt = (r: Live) => (r.mark ? `/api/curve/account/${r.kind}/${r.id}?v=${r.mark}` : null);
-// who each redirected coin pays and how much went out so far, by mint. re-read after 20 s, empty while off
+// who each redirected coin pays and how much went out so far, by mint. re-read after 20 s (3 s while a fresh coin is
+// due), empty while off. not a pure read: it stores the account pictures the create form found
 export async function curveRedirects(): Promise<Map<string, RedirectPaid>> {
   if (!redirectsOn()) return new Map();
   if (Date.now() - seen.at < readEvery()) return seen.map;
@@ -349,7 +349,7 @@ export function redirectBot() {
   void (async () => {
     let last = -1;
     for (;;) {
-      await new Promise((r) => setTimeout(r, 60_000));
+      await sleep(60_000);
       const w = roundMs();
       const now = Date.now();
       if (Math.floor(now / w) !== last && now % w >= (2 * w) / 3) {

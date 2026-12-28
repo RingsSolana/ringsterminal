@@ -40,11 +40,11 @@ import type { Pair, Pool as SwapPool } from "@/lib/curve/pairs.mjs";
 import * as ring from "@/lib/curve/ring.mjs";
 import type { Curve, Opening, PairConfig, StakeAccount } from "@/lib/curve/ring.mjs";
 import { createHash } from "node:crypto";
-import { blockOf, headOf, openLog, pageOf, sleep, syncLog, timeout, type BoardRecord, type CurveLog } from "@/server/curveHistory";
+import { blockOf, headOf, openLog, pageOf, syncLog, type BoardRecord, type CurveLog } from "@/server/curveHistory";
 import { imageOf, metaOf } from "@/server/curveMeta";
 import { purseEmpty, watchPurse } from "@/server/curvePurse";
 import { curveDataDir, curveOn, env } from "@/server/env";
-import { ApiError, base64Bytes, warnEvery } from "@/server/http";
+import { ApiError, base64Bytes, settled, sleep, timeout, untilConfirmed, warnEvery } from "@/server/http";
 import { solUsd } from "@/server/market";
 import { KEY_SEND_FEE, REFILL_UNDER, SIGNATURE_FEE, type RelayExtras } from "../lib/curve/relay";
 
@@ -142,7 +142,8 @@ type Service = {
   rent0: bigint;
 };
 
-// process-wide state sits on globalThis b/c a build loads this module twice (start-up code + routes)
+// process-wide state sits on globalThis b/c a build loads this module twice (start-up code + routes). the plain
+// module-level values further down (held, the caches) are per copy
 const slots = globalThis as {
   __ringsCurve?: Promise<Service>;
   __ringsCurveFeed?: Feed;
@@ -236,20 +237,17 @@ const pastRecipient = (data: Buffer, offset: number) => {
   return end + 4 + data.readUInt32LE(end);
 };
 
-// lib.rs Route
-type Route = { data: Buffer; amountAt: number; accounts: number; minRate: bigint };
-
 // the payment: a ring transfer behind its u32 length. last field of every paying ix but a creation's, wich its Launch
 // (lib.rs) may follow: an opening (6 bytes), the payee (1 or 33 more), then an extra fee (2). fields before it are walked
 // in the order the program reads them and nothing else may follow, the program wouldn't look at it. `buy` = a
 // creation's first buy in lamports, `feeAt` where the relay fee sits, `route` a pair trade's swap
-function paymentOf(kind: Kind, data: Buffer): { payment: Buffer; buy: bigint; feeAt: number; route?: Route } {
+function paymentOf(kind: Kind, data: Buffer): { payment: Buffer; buy: bigint; feeAt: number; route?: pairs.IxRoute } {
   const k = solKind(kind);
   try {
     let offset = 8;
     let buy = 0n;
     let feeAt = 0;
-    let route: Route | undefined;
+    let route: pairs.IxRoute | undefined;
     const skipVec = () => {
       offset += 4 + data.readUInt32LE(offset);
     };
@@ -620,19 +618,8 @@ function keepRecords({ stake, records }: Awaited<ReturnType<typeof stakeRecords>
 }
 
 type Status = NonNullable<Awaited<ReturnType<typeof statusOf>>>;
-const settled = (st: Status | null | undefined): st is Status => st?.confirmationStatus === "confirmed" || st?.confirmationStatus === "finalized";
 const notConfirmed = (sig: Signature, until: number) =>
   new ApiError(504, "Sent, but not confirmed in a minute. Check again before resending.", { sig, until } satisfies RelayExtras);
-
-// reads `status` till it's confirmed. `wait(asked)` runs before each read, sleeps however the caller wants and returns
-// false to give up (-> undefined)
-export async function untilConfirmed(status: () => Promise<Status | null | undefined>, wait: (asked: number) => Promise<boolean>) {
-  for (let asked = 0; await wait(asked); asked++) {
-    const st = await status();
-    if (settled(st)) return st;
-  }
-  return undefined;
-}
 
 // the answer for a confirmed sig (+ a history sync), or the program's refusal if it failed. logs null = landed but not
 // served yet, the browser asks its own node then
@@ -1304,7 +1291,7 @@ export type CoinRow = {
   lastTrade: number | null;
   opening: Opening | null; // null = its own fee from the start
   feeBps: number; // once open, incl the rewards' part
-  rewards: "holders" | "creator" | "floor" | "loans" | null; // a floor or loans coin's stay in it
+  rewards: ring.RewardsTo | null; // a floor or loans coin's stay in it
   floor: { held: string; paid: string; handIns: number } | null; // lamports held, paid out to hand ins, how many
   // a loans coin's pot, what's lent out of it, the tokens locked under loans, loans open and made
   loans: { pot: string; lent: string; locked: string; open: number; made: number } | null;

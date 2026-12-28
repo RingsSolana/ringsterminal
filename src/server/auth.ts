@@ -98,6 +98,8 @@ export async function sessionWallet(req: Request): Promise<string | null> {
   return row?.wallet ?? null;
 }
 
+// nothing calls this yet: no route is gated on the session, only /api/auth/session reads it. so the sanctions check at
+// sign-in screens the page's own flow and nothing else
 export async function requireWallet(req: Request): Promise<string> {
   const w = await sessionWallet(req);
   if (!w) throw new ApiError(401, "Sign in first.");

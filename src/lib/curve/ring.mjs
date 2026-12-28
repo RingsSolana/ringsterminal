@@ -42,6 +42,8 @@ export const NATIVE_MINT = address("So11111111111111111111111111111111111111112"
 export const POOL_TOKENS = 210_896_722_076_444n;
 export const TOTAL_SUPPLY = 1_000_000_000_000_000n;
 export const MAX_RELAY_FEE = 1_000_000n;
+// lamports per signature on a tx
+export const SIGNATURE_FEE = 5_000n;
 // opening caps: the most a new coin's trades can pay, and the longest it can take to fall to the coin's fee (math.rs)
 export const OPENING_MAX_BPS = 9_900;
 export const OPENING_MAX_SECONDS = 86_400;
@@ -91,7 +93,8 @@ const enc = getAddressEncoder();
 const dec = getAddressDecoder();
 export const pda = async (seeds, program = CURVE) => (await getProgramDerivedAddress({ programAddress: program, seeds }))[0];
 export const RING_CONFIG = await pda([Buffer.from("ring_auth")]);
-// holds the relayer, the only one who may send creations and trades
+// holds our relayer and the others set_relayers lists, the only ones who may send creations and trades. payouts
+// and refills are ours alone
 export const CONFIG = await pda([Buffer.from("config")]);
 
 const sha = (...parts) => Buffer.from(sha256(Buffer.concat(parts.map((p) => Buffer.from(p)))));
@@ -179,7 +182,8 @@ export function payoutChain(records) {
 // spends them together and leaves one. the chain sees neither: each note shows a one-time key named after the note
 // its payment spends (the pool takes a tag only once, so no two notes share one, whatever tab or device made them),
 // and every payment shows SPENDS notes spent. scan() rebuilds the record from the curve's history, read() keeps it
-// up to date
+// up to date. loans, stakes and creator claims of a pair coin branch on c.pair in here; its trades and exits are in
+// pairs.mjs since they price off the pool
 export class RingWallet {
   constructor(client, master, registry) {
     this.client = client;
@@ -641,17 +645,9 @@ export class RingWallet {
   // piece i of buyProofs once pay is proved, ready to send at reserves. its min out is what it gets if every other
   // piece lands first, less slippageBps
   buyPiece(c, proofs, i, pay, { reserves, relayer, slippageBps = 100n }) {
-    // a piece too small to buy anything doesn't count in the others' mins, it gets refused on its own
-    const after = (r, s) => {
-      try {
-        return afterBuy(r, quoteBuy(r, s));
-      } catch {
-        return r;
-      }
-    };
     const p = proofs[i];
     const piece = { pay, relayFee: p.relayFee, spend: p.spend, to: this.payKey("out", pay.spends), refund: this.payKey("refund", pay.spends) };
-    const others = proofs.filter((o, j) => j !== i && o.spend > 0n).map((o) => o.spend).reduce(after, reserves);
+    const others = proofs.filter((o, j) => j !== i && o.spend > 0n).map((o) => o.spend).reduce(afterSpend, reserves);
     piece.minTokensOut = lessSlippage(quoteBuy(others, piece.spend).tokensOut, slippageBps);
     piece.ix = buyIx(c, this.client.tree, pay, { minTokensOut: piece.minTokensOut, relayer });
     return piece;
@@ -826,7 +822,7 @@ export class RingWallet {
   async stakePlan({ c, amount }) {
     const [p, rent, cost] = await Promise.all([this.parked(c, amount, "stake", stakeAddress), stakeRent(this.client), relayCost(this.client)]);
     if (p.tokens < MIN_STAKE) throw new Error("Stake at least one token.");
-    const relayFee = cost + 5_000n;
+    const relayFee = cost + SIGNATURE_FEE;
     const need = rent + REFILL_SOL + relayFee;
     return { list: p.list, tokens: p.tokens, key: p.key, address: p.address, relayFee, short: p.has < need ? need - p.has : 0n };
   }
@@ -854,7 +850,7 @@ export class RingWallet {
   // what its address still lacks.
   async loanPlan({ c, amount }) {
     const [p, rent, cost] = await Promise.all([this.parked(c, amount, "loan", loanAddress), loanRent(this.client), relayCost(this.client)]);
-    const relayFee = cost + 5_000n;
+    const relayFee = cost + SIGNATURE_FEE;
     const need = rent + relayFee;
     return { list: p.list, tokens: p.tokens, key: p.key, address: p.address, relayFee, short: p.has < need ? need - p.has : 0n };
   }
@@ -1125,7 +1121,7 @@ export class RingWallet {
     const queue = this.utxos.filter((u) => !u.final);
     const matched = new Set();
     // takes t's notes named i into the record; false if one is of a coin not in the asset list
-    const claim = (t, i, tag, kp) => {
+    const takeNotes = (t, i, tag, kp) => {
       matched.add(tag);
       let all = true;
       for (const n of t.notes.get(tag)) {
@@ -1155,18 +1151,18 @@ export class RingWallet {
       if (!byTag.has(tag)) continue;
       this.last = Math.max(this.last, i);
       const kp = this.key(i);
-      for (const t of byTag.get(tag)) claim(t, i, tag, kp);
+      for (const t of byTag.get(tag)) takeNotes(t, i, tag, kp);
       kp.destroy();
     }
     const traded = new Set(this.trades.map((x) => x.sig));
     const taken = new Set();
     // takes the notes t deposited for records named i, once per tx and tag. true if there were any
-    const named = (t, i) => {
+    const takeNamedNotes = (t, i) => {
       const tag = (this.tagsByName[i] ??= this.tagOf(i));
       if (!t.notes.has(tag) || taken.has(`${t.sig}:${tag}`)) return false;
       taken.add(`${t.sig}:${tag}`);
       const kp = this.key(i);
-      claim(t, i, tag, kp);
+      takeNotes(t, i, tag, kp);
       kp.destroy();
       return true;
     };
@@ -1211,20 +1207,20 @@ export class RingWallet {
           const s = this.stakes.get(p.key);
           if (!s) continue;
           s.payouts.set(p.index, { sig: t.sig, amount: BigInt(p.amount), fee: BigInt(p.fee), time: Number(p.time) });
-          more = named(t, `payout:${p.key}:${p.index}`) || more;
+          more = takeNamedNotes(t, `payout:${p.key}:${p.index}`) || more;
         }
         const s = t.unstake && this.stakes.get(t.unstake.key);
         if (s) {
           s.ended ??= { sig: t.sig, amount: BigInt(t.unstake.amount), fee: BigInt(t.unstake.fee), time: Number(t.unstake.time) };
-          more = named(t, `unstake-tokens:${s.key}`) || more;
-          more = named(t, `unstake-pair:${s.key}`) || more;
-          more = named(t, `unstake-sol:${s.key}`) || more;
+          more = takeNamedNotes(t, `unstake-tokens:${s.key}`) || more;
+          more = takeNamedNotes(t, `unstake-pair:${s.key}`) || more;
+          more = takeNamedNotes(t, `unstake-sol:${s.key}`) || more;
         }
         const l = t.repaid && this.loans.get(t.repaid.key);
         if (l) {
           l.ended ??= { sig: t.sig, amount: BigInt(t.repaid.amount), fee: BigInt(t.repaid.fee), time: Number(t.repaid.time) };
-          more = named(t, `repay-tokens:${l.key}`) || more;
-          more = named(t, `repay-sol:${l.key}`) || more;
+          more = takeNamedNotes(t, `repay-tokens:${l.key}`) || more;
+          more = takeNamedNotes(t, `repay-sol:${l.key}`) || more;
         }
         const r = t.refilled && this.stakes.get(t.refilled.key);
         if (r) r.refills.set(t.sig, { slot: t.slot, at: t.at });
@@ -1232,8 +1228,8 @@ export class RingWallet {
         if (c) {
           c.claims.set(t.claim.index, { sig: t.sig, amount: BigInt(t.claim.amount), fee: BigInt(t.claim.fee), time: Number(t.claim.time) });
           // a claim built while another one landed carries the number before its own
-          let took = named(t, `claim:${c.key}:${t.claim.index}`);
-          if (!took && t.claim.index > 0) took = named(t, `claim:${c.key}:${t.claim.index - 1}`);
+          let took = takeNamedNotes(t, `claim:${c.key}:${t.claim.index}`);
+          if (!took && t.claim.index > 0) took = takeNamedNotes(t, `claim:${c.key}:${t.claim.index - 1}`);
           more = took || more;
         }
       }
@@ -1255,7 +1251,7 @@ export class RingWallet {
           const i = this.payKey(what, [u]);
           const kp = this.key(i);
           const tag = hex(kp.shieldedAddress().confidentialViewTag());
-          if (t.notes.has(tag)) all = claim(t, i, tag, kp) && all;
+          if (t.notes.has(tag)) all = takeNotes(t, i, tag, kp) && all;
           kp.destroy();
         }
         // final: unsettle() leaves it spent
@@ -1360,6 +1356,16 @@ export async function setRelayerIx({ payer, authority, relayer }) {
   };
 }
 
+// sets the others the config trusts like ours to exactly relayers, none clears the list. same accts as set_relayer
+export async function setRelayersIx({ payer, authority, relayers }) {
+  const { accounts } = await setRelayerIx({ payer, authority, relayer: payer });
+  return {
+    programAddress: CURVE,
+    accounts,
+    data: Buffer.concat([disc("set_relayers"), u32(relayers.length), ...relayers.map((r) => enc.encode(r))]),
+  };
+}
+
 // makes the ring config, once per program. authority = the upgrade authority, it becomes the ring's
 export async function initRingIx({ payer, authority }) {
   return {
@@ -1402,6 +1408,13 @@ export async function closeCurveIx({ authority, mint, to }) {
 
 // config acct data -> the relayer it names
 export const readConfig = (d) => dec.decode(d.subarray(8, 40));
+
+// config acct data -> the others set_relayers listed: a u32 count after the bump, then the keys. a config from
+// befor the list is 41 bytes and lists none
+export function readRelayers(d) {
+  const n = d.length > 41 ? d.readUInt32LE(41) : 0;
+  return Array.from({ length: n }, (_, i) => dec.decode(d.subarray(45 + 32 * i, 77 + 32 * i)));
+}
 
 // pair coins: curves that run in another coin (USDC) and still trade in SOL, swapped through the program the pair's
 // settings name. the upgrade authority sets those at ["pair", pair mint]
@@ -1501,7 +1514,7 @@ async function untilIndexed(client, hash, ms, stop = () => false) {
   }
 }
 
-// what sending a payment costs the relayer: its sig (5000 lamports) + the tree's fee, however many notes it shows
+// what sending a payment costs the relayer: its sig (SIGNATURE_FEE) + the tree's fee, however many notes it shows
 export async function relayCost(client) {
   const read = async () => {
     const v = (await client.solanaRpc.getAccountInfo(client.tree, { encoding: "base64" }).send()).value;
@@ -1514,7 +1527,7 @@ export async function relayCost(client) {
     had.at = Date.now();
     void read().catch(() => {});
   }
-  return 5_000n + treeFees.get(client.tree).fee;
+  return SIGNATURE_FEE + treeFees.get(client.tree).fee;
 }
 
 const rents = new Map();
@@ -1541,7 +1554,7 @@ export const loanRent = (client) => rentOf(client, LOAN_LEN);
 // relaying the payment. the creator pays this plus the vault's rent
 // a pair coin's: a longer curve acct and its pair vault too
 export async function createCost(client, paired = false) {
-  let total = METADATA_FEE + 5_000n + (await relayCost(client));
+  let total = METADATA_FEE + SIGNATURE_FEE + (await relayCost(client));
   for (const n of [82, paired ? PAIR_CURVE_LEN : CURVE_LEN, 165, 165, 48, METADATA_LEN, ...(paired ? [165] : [])]) {
     total += BigInt(await client.solanaRpc.getMinimumBalanceForRentExemption(BigInt(n)).send());
   }
@@ -1575,7 +1588,8 @@ export const feeFor = (rewards, extraBps = 0) => (rewards ? FEE_BPS + REWARDS_BP
 // only creator coins (theirs or someone they name), floor and loans coins can add an extra fee
 export const takesExtra = (rewards) => rewards === "creator" || rewards === "floor" || rewards === "loans";
 
-const KINDS = { holders: HOLDERS, creator: CREATOR, floor: FLOOR, loans: LOANS };
+// rewards (RewardsTo) -> its lib.rs Payee kind
+export const KINDS = { holders: HOLDERS, creator: CREATOR, floor: FLOOR, loans: LOANS };
 
 // lib.rs Launch: the opening if set (zeros in its place when only rewards are), the payee kind, a creator's key, the extra fee last
 function launchBytes(opening, rewards, key, extraBps = 0) {
@@ -1942,7 +1956,7 @@ export async function repayIx(c, payment, { key, tree, relayer, tokensTo, solTo,
 const routeBytes = (r) => Buffer.concat([vec(r.data), u16(r.amountAt), u8(r.accounts.length), u64(r.minRate)]);
 
 // a pair coin's pair config, mint, vault and the pool's vault for the mint
-const pairOf = (c) => [
+const pairMetas = (c) => [
   { address: c.pair.config, role: AccountRole.READONLY },
   { address: c.pair.mint, role: AccountRole.READONLY },
   { address: c.pair.vault, role: AccountRole.WRITABLE },
@@ -1952,7 +1966,7 @@ const pairOf = (c) => [
 // PairTrade: TradeRing's accts, the pair's and the route's
 const pairTradeAccounts = (c, tree, relayer, route) => [
   ...tradeAccounts(c, tree, relayer),
-  ...pairOf(c),
+  ...pairMetas(c),
   { address: ROUTE, role: AccountRole.READONLY },
   { address: c.pair.route, role: AccountRole.WRITABLE },
   { address: WSOL, role: AccountRole.WRITABLE },
@@ -1989,7 +2003,7 @@ export function handInPairIx(c, tree, payment, o) {
   accounts[1] = { address: c.mint, role: AccountRole.WRITABLE };
   return {
     programAddress: CURVE,
-    accounts: [...accounts, ...pairOf(c), { address: relayerPair, role: AccountRole.WRITABLE }, ...payment.accounts],
+    accounts: [...accounts, ...pairMetas(c), { address: relayerPair, role: AccountRole.WRITABLE }, ...payment.accounts],
     data: Buffer.concat([disc("hand_in_pair"), u64(minOut), to, u64(relayFee), vec(payment.data)]),
   };
 }
@@ -1998,7 +2012,7 @@ export function handInPairIx(c, tree, payment, o) {
 export async function createPairIx(c, relayer, payment, { name, symbol, uri, opening, rewards, extraBps }) {
   return {
     programAddress: CURVE,
-    accounts: [...(await creationAccounts(c, relayer)), ...pairOf(c).slice(0, 3), ...payment.accounts],
+    accounts: [...(await creationAccounts(c, relayer)), ...pairMetas(c).slice(0, 3), ...payment.accounts],
     data: Buffer.concat([disc("create_pair"), str(name), str(symbol), str(uri), vec(payment.data), ...launchBytes(opening, rewards, payment.terms?.key, extraBps)]),
   };
 }
@@ -2018,7 +2032,7 @@ export async function createAndBuyPairIx(c, relayer, tree, payment, o) {
       { address: c.poolTokens, role: AccountRole.WRITABLE },
       { address: tree, role: AccountRole.WRITABLE },
       { address: RING_CONFIG, role: AccountRole.READONLY },
-      ...pairOf(c).slice(0, 3),
+      ...pairMetas(c).slice(0, 3),
       { address: ROUTE, role: AccountRole.READONLY },
       { address: WSOL, role: AccountRole.WRITABLE },
       { address: NATIVE_MINT, role: AccountRole.READONLY },
@@ -2038,7 +2052,7 @@ export async function payoutPairIx(c, key, { tree, relayer, record, next, fee, r
   const { accounts } = await payoutIx(c, key, { tree, relayer, record, next, fee });
   return {
     programAddress: CURVE,
-    accounts: [...accounts, ...pairOf(c), { address: relayerPair, role: AccountRole.WRITABLE }, { address: TOKEN, role: AccountRole.READONLY }],
+    accounts: [...accounts, ...pairMetas(c), { address: relayerPair, role: AccountRole.WRITABLE }, { address: TOKEN, role: AccountRole.READONLY }],
     data: Buffer.concat([disc("payout_pair"), record, next, u64(fee)]),
   };
 }
@@ -2048,7 +2062,7 @@ export async function unstakePairIx(c, { key, tree, relayer, dueTo, tokensTo, pa
   const { accounts } = await unstakeIx(c, { key, tree, relayer, dueTo, tokensTo, solTo, relayFee });
   return {
     programAddress: CURVE,
-    accounts: [...accounts, ...pairOf(c)],
+    accounts: [...accounts, ...pairMetas(c)],
     data: Buffer.concat([disc("unstake_pair"), tokensTo, pairTo, solTo, u8(c.poolBump), u64(relayFee)]),
   };
 }
@@ -2058,7 +2072,7 @@ export function claimCreatorPairIx(c, { key, tree, relayer, to, relayFee, relaye
   const { accounts } = claimCreatorIx(c, { key, tree, relayer, to, relayFee });
   return {
     programAddress: CURVE,
-    accounts: [...accounts, ...pairOf(c), { address: relayerPair, role: AccountRole.WRITABLE }, { address: TOKEN, role: AccountRole.READONLY }],
+    accounts: [...accounts, ...pairMetas(c), { address: relayerPair, role: AccountRole.WRITABLE }, { address: TOKEN, role: AccountRole.READONLY }],
     data: Buffer.concat([disc("claim_creator_pair"), to, u64(relayFee)]),
   };
 }
@@ -2067,14 +2081,14 @@ export function claimCreatorPairIx(c, { key, tree, relayer, to, relayFee, relaye
 export async function borrowPairIx(c, tree, payment, o) {
   const { accounts, data } = await borrowIx(c, tree, payment, o);
   const own = accounts.length - payment.accounts.length;
-  return { programAddress: CURVE, accounts: [...accounts.slice(0, own), ...pairOf(c), ...payment.accounts], data: Buffer.concat([disc("borrow_pair"), data.subarray(8)]) };
+  return { programAddress: CURVE, accounts: [...accounts.slice(0, own), ...pairMetas(c), ...payment.accounts], data: Buffer.concat([disc("borrow_pair"), data.subarray(8)]) };
 }
 
 // repayIx for a pair coin: payment brings the pair coin back into the pair vault, the loan acct's lamports stay SOL
 export async function repayPairIx(c, payment, o) {
   const { accounts, data } = await repayIx(c, payment, o);
   const own = accounts.length - payment.accounts.length;
-  return { programAddress: CURVE, accounts: [...accounts.slice(0, own), ...pairOf(c).slice(0, 3), ...payment.accounts], data: Buffer.concat([disc("repay_pair"), data.subarray(8)]) };
+  return { programAddress: CURVE, accounts: [...accounts.slice(0, own), ...pairMetas(c).slice(0, 3), ...payment.accounts], data: Buffer.concat([disc("repay_pair"), data.subarray(8)]) };
 }
 
 // upgrade authority only: a pair coin's platform fees (in the pair coin) to `to`, a token acct of it
@@ -2354,7 +2368,8 @@ const ceilDiv = (a, b) => (a + b - 1n) / b;
 const feeOn = (amount, bps) => ceilDiv(amount * BigInt(bps), BPS);
 const reserveX = (r) => r.base_sol + r.sol_reserve;
 const reserveY = (r) => (r.bonded ? r.pool_tokens : r.tokens_end + r.tokens_for_sale);
-const lessSlippage = (v, bps) => {
+// v less bps of slippage, at least 1
+export const lessSlippage = (v, bps) => {
   const m = (v * (BPS - BigInt(bps))) / BPS;
   return m > 0n ? m : 1n;
 };
@@ -2433,6 +2448,16 @@ export function afterBuy(r, b) {
   if (r.bonded) return { ...r, sol_reserve: r.sol_reserve + b.net, pool_tokens: r.pool_tokens - b.tokensOut };
   const s = { ...r, sol_reserve: r.sol_reserve + b.net, tokens_for_sale: r.tokens_for_sale - b.tokensOut };
   return b.bonds ? { ...s, base_sol: 0n, bonded: true, pool_tokens: TOTAL_SUPPLY - r.curve_tokens } : s;
+}
+
+// r after a buy of spend lamports. one that buys nothing leaves r as it is: a piece that small doesn't count in the
+// others' mins, it gets refused on its own
+export function afterSpend(r, spend) {
+  try {
+    return afterBuy(r, quoteBuy(r, spend));
+  } catch {
+    return r;
+  }
 }
 
 // apply_sell

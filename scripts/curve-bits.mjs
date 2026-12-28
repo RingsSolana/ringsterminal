@@ -13,6 +13,16 @@ export const must = (ok, what) => {
   if (!ok) throw new Error(`failed: ${what}`);
 };
 
+// a sig's status once it's "confirmed" (or finalized), err and all. polls up to tries times, ms apart, then gives up
+export async function confirmedStatus(rpc, sig, tries = 120, ms = 500) {
+  for (let i = 0; i < tries; i++) {
+    const st = (await rpc.getSignatureStatuses([sig]).send()).value[0];
+    if (st?.confirmationStatus === "confirmed" || st?.confirmationStatus === "finalized") return st;
+    await sleep(ms);
+  }
+  throw new Error(`not confirmed: ${sig}`);
+}
+
 // one note as a string, so two records compare note by note
 export const noteKey = (u) => [u.key, u.id, u.asset, u.amount, Buffer.from(u.blinding).toString("hex"), u.spent].join(":");
 

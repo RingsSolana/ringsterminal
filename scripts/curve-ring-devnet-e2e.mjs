@@ -30,13 +30,14 @@ import { getCreateSplInterfaceInstructionAsync } from "@heliuslabs/spr/instructi
 import { InstructionTag } from "@heliuslabs/spr/interface";
 import "./curve-devnet-id.mjs";
 import {
-  ATA_PROGRAM, CONFIG, CURVE, KEY_MESSAGE, MAX_RELAY_FEE, OWNER, POOL_TOKENS, RING_CONFIG, RING_DEPOSIT, RING_TRANSACT, RingWallet, SPENDS, SYSTEM, TOKEN, TOTAL_SUPPLY,
-  buyIx, closeCurveIx, closedEvent, createCost, createIx, createdEvent, curveAccounts, curveHistory, disc, exitIx, exitVault, initRingIx, mainPoolSol, marketCap, pda, poolCalls,
-  quoteBuy, quoteSell, readConfig, readCurve, readRingDeposit, readRingTransfer, relayCost, ringFetch, sellIx, setRelayerIx, tradeEvent, u64, u8,
+  CONFIG, CURVE, KEY_MESSAGE, MAX_RELAY_FEE, OWNER, POOL_TOKENS, RING_CONFIG, RING_DEPOSIT, RING_TRANSACT, RingWallet, SPENDS, SYSTEM, TOTAL_SUPPLY,
+  buyIx, closeCurveIx, closedEvent, createCost, createIx, createdEvent, curveAccounts, curveHistory, disc, exitIx, exitVault, initRingIx, mainPoolSol, marketCap, openTokenAccountIx,
+  poolCalls, quoteBuy, quoteSell, readConfig, readCurve, readRingDeposit, readRingTransfer, relayCost, ringFetch, sellIx, setRelayerIx, setRelayersIx,
+  tokenAccount, tradeEvent, u64, u8,
 } from "./curve-ring.mjs";
 import { fund } from "./curve-fund.mjs";
 import { olderWallet } from "./curve-older-notes.mjs";
-import { cut, emptied, noteKey, outOf, secs, sleep, sol, sum } from "./curve-bits.mjs";
+import { cut, emptied, noteKey, outOf, secs, short, sleep, sol, sum } from "./curve-bits.mjs";
 import { deployerSigner, directKit, heliusKey, refusal, siteRelayerSigner, transfer } from "./curve-e2e.mjs";
 
 const { KEY, hide } = heliusKey({ logs: true });
@@ -50,7 +51,6 @@ const BUY = 20_000_000n;
 const PROOF_FEE = 100_000n;
 
 const log = (...a) => console.log(...a.map(hide));
-const short = (a) => `${a.slice(0, 4)}…${a.slice(-4)}`;
 const enc = getAddressEncoder();
 
 const OWN_PROVER = process.env.CURVE_PROVER;
@@ -343,13 +343,7 @@ await refused("a creation sent by another relayer", async () => {
 }, "NotRelayer");
 // ---- another platform's relayer on the config's list: a real buy goes through it like through ours, and once it's
 // off the list the same buy is refused again
-const listRelayers = async (keys) => {
-  const n = Buffer.alloc(4);
-  n.writeUInt32LE(keys.length);
-  // same accounts as set_relayer
-  const ix = await setRelayerIx({ payer: deployer.address, authority: deployer.address, relayer: deployer.address });
-  return send([{ ...ix, data: Buffer.concat([disc("set_relayers"), n, ...keys.map((k) => Buffer.from(enc.encode(k)))]) }], [deployer]);
-};
+const listRelayers = async (keys) => send([await setRelayersIx({ payer: deployer.address, authority: deployer.address, relayers: keys })], [deployer]);
 const other = await generateKeyPairSigner();
 await send([transfer(deployer, other.address, SOL / 100n)], [deployer]);
 await listRelayers([other.address]);
@@ -369,19 +363,8 @@ await refused("the same relayer's buy once it's off the list", async () => {
 const otherLeft = await balance(other.address);
 if (otherLeft > 0n) await send([transfer(other, deployer.address, otherLeft)], [deployer, other]);
 await refused("tokens out of the ring to a wallet", async () => {
-  const ata = await pda([enc.encode(fresh.address), enc.encode(TOKEN), enc.encode(c.mint)], ATA_PROGRAM);
-  const open = {
-    programAddress: ATA_PROGRAM,
-    accounts: [
-      { address: deployer.address, role: AccountRole.WRITABLE_SIGNER },
-      { address: ata, role: AccountRole.WRITABLE },
-      { address: fresh.address, role: AccountRole.READONLY },
-      { address: c.mint, role: AccountRole.READONLY },
-      { address: SYSTEM, role: AccountRole.READONLY },
-      { address: TOKEN, role: AccountRole.READONLY },
-    ],
-    data: u8(1),
-  };
+  const ata = await tokenAccount(fresh.address, c.mint);
+  const open = await openTokenAccountIx(deployer.address, fresh.address, c.mint);
   const p = await A.withdrawal({ asset: c.mint, amount: 1n, to: ata, payer: relayer.address, mint: c.mint });
   return simulate([open, await exitIx(fresh.address, p, { relayer: relayer.address })], [deployer, relayer]);
 }, "TokensStayInRing");

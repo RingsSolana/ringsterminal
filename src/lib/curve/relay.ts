@@ -7,7 +7,7 @@ import { b64 } from "@/core/codec";
 import * as ring from "@/lib/curve/ring.mjs";
 import type { Ix } from "@/lib/curve/ring.mjs";
 
-export const SIGNATURE_FEE = 5_000n; // per signature
+export const SIGNATURE_FEE = ring.SIGNATURE_FEE; // per signature
 // a key-signed tx (refill, unstake, a creator's claim): the relayer's sig + the key's
 export const KEY_SEND_FEE = 2n * SIGNATURE_FEE;
 // a stake's payout records: its page refills under REFILL_AT left, and the relay takes a refill only under

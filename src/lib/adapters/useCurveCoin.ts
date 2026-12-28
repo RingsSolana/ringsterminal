@@ -42,6 +42,11 @@ const sidePresets = (small: boolean) => ({ buy: small ? ["0.01", "0.05", "0.1"] 
 // percent -> bps, capped at 50%. 0 or junk counts as 1%
 const slipBps = (pct: number) => BigInt(Math.round(Math.max(0, Math.min(50, pct || 1)) * 100));
 const pctBps = (slippage: string) => slipBps(Number(slippage.replace("%", "")));
+// the instant panel's sizes: SOL rounded to lamports, a % sell to the hundredth of a percent (100 at most)
+const panelLamports = (sol: number) => BigInt(Math.round(sol * 1e9));
+const panelPart = (have: bigint, pct: number) => (have * BigInt(Math.round(Math.min(100, pct) * 100))) / 10_000n;
+// what a side panel % preset puts in the amount field, whole percents of `have`
+const presetText = (have: bigint, pct: number) => String(Number((have * BigInt(Math.round(pct))) / 100n) / TOKEN);
 const lastSlot = (res: PiecesResult) => res.landed.reduce((m, l) => Math.max(m, l.slot), 0) || undefined;
 const them = (n: number) => (n === 1 ? "it" : "them");
 // says "nothing was spent" once, unless the message already does
@@ -148,8 +153,8 @@ export function useCurveCoin(mintText: string) {
   const sec = TIMEFRAMES[timeframe] ?? 900;
   // candles from the server, only for a coin with more trades than the page gets (null otherwise)
   const [served, setServed] = useState<{ mint: string; sec: number; bars: Candle[] } | null>(null);
-  const asking = useRef({ sec, served });
-  asking.current = { sec, served };
+  const latestChart = useRef({ sec, served });
+  latestChart.current = { sec, served };
   const [tab, setTab] = useState<"trades" | "about">("trades");
   const [quote, setQuote] = useState<{ state: "idle" | "loading" | "ready" | "error"; value: Record<string, unknown> | null; error: string | null }>({ state: "idle", value: null, error: null });
   const [tx, setTx] = useState<Tx>(IDLE);
@@ -190,7 +195,7 @@ export function useCurveCoin(mintText: string) {
   const load = useCallback(async () => {
     if (!mint) return setStatus("notFound");
     try {
-      const { sec, served: had } = asking.current;
+      const { sec, served: had } = latestChart.current;
       const held = had?.mint === mint && had.sec === sec ? had.bars : [];
       const r = await fetch(`/api/curve/coins/${mint}?tf=${sec}&since=${held.at(-1)?.time ?? 0}`, { credentials: "omit" });
       if (r.status === 404) return setStatus("notFound");
@@ -198,7 +203,7 @@ export function useCurveCoin(mintText: string) {
       const got = (await r.json()) as CoinPage;
       setData(got);
       if (!got.candles) setServed(null);
-      else if (sec === asking.current.sec || asking.current.served?.mint !== mint) setServed({ mint, sec, bars: joined(held, got.candles) });
+      else if (sec === latestChart.current.sec || latestChart.current.served?.mint !== mint) setServed({ mint, sec, bars: joined(held, got.candles) });
       takeRate(got.solUsd);
       takeSkew(got.now);
       await readCurve();
@@ -245,7 +250,7 @@ export function useCurveCoin(mintText: string) {
   // after a trade: the curve first (the new holding valued on the old reserves reads as a loss), from its logs or
   // read at its slot. then the balances, and the trade list again once it's confirmed since the server's history only
   // has it from then on
-  const after = useCallback(
+  const refreshAfterTrade = useCallback(
     async (res: PiecesResult, side: Side) => {
       const end = curveAfter(res, side);
       if (!end) await Promise.race([readCurve(lastSlot(res)).catch(() => {}), new Promise((r) => setTimeout(r, 4000))]);
@@ -291,19 +296,19 @@ export function useCurveCoin(mintText: string) {
       if (v > 0n && !list.includes(v)) list.push(v);
     };
     const buys: bigint[] = [];
-    for (const a of panel.buy) if (a > 0) add(buys, BigInt(Math.round(a * 1e9)));
+    for (const a of panel.buy) if (a > 0) add(buys, panelLamports(a));
     for (const v of presets.buy) add(buys, lamportsOf(v));
     const have = balance.tokens;
     const sells: { pct: number; base: bigint }[] = [];
     if (have > 0n) {
       for (const pct of panel.sell) {
         if (!(pct > 0)) continue;
-        const base = (have * BigInt(Math.round(Math.min(100, pct) * 100))) / 10_000n;
+        const base = panelPart(have, pct);
         sells.push({ pct, base: base > have ? have : base });
       }
       for (const v of presets.sell) {
         const pct = Number(v.slice(0, -1));
-        sells.push({ pct, base: baseOf(String(Number((have * BigInt(Math.round(pct))) / 100n) / TOKEN)) });
+        sells.push({ pct, base: baseOf(presetText(have, pct)) });
       }
     }
     const order = [...sells.filter((s) => s.pct >= 100), ...sells.filter((s) => s.pct < 100)];
@@ -419,7 +424,7 @@ export function useCurveCoin(mintText: string) {
         const res: PiecesResult = s === "buy" ? await member.buy(mint, base, slip, text, onPiece) : await member.sell(mint, base, slip, text, onPiece, reserves ?? undefined);
         // resent pieces can be fewer than the ones they replace; drop the slots that would never finish
         pieces.splice(0, Infinity, ...pieces.filter((p) => p && p.state !== "proving" && p.state !== "sending"));
-        await after(res, s);
+        await refreshAfterTrade(res, s);
         const { landed, refused, unknown } = res;
         if (!refused.length && !unknown.length) {
           setAmount("");
@@ -438,7 +443,7 @@ export function useCurveCoin(mintText: string) {
         show("failed", "Nothing was spent.", (e as Error).message);
       }
     },
-    [member, mint, data, slippage, after, reserves, pairMint, unit],
+    [member, mint, data, slippage, refreshAfterTrade, reserves, pairMint, unit],
   );
 
   // the floating instant panel's trade: its preset's slippage, and the page's status box is left alone. anything
@@ -449,8 +454,8 @@ export function useCurveCoin(mintText: string) {
       const asset = t.side === "buy" ? SOL_MINT : mint;
       const have = member.held(asset);
       let base: bigint;
-      if (t.side === "buy") base = BigInt(Math.round(t.amount * 1e9));
-      else if (t.pct !== undefined) base = (have * BigInt(Math.round(Math.min(100, t.pct) * 100))) / 10_000n;
+      if (t.side === "buy") base = panelLamports(t.amount);
+      else if (t.pct !== undefined) base = panelPart(have, t.pct);
       else base = BigInt(Math.floor(t.amount * TOKEN));
       if (t.side === "sell" && base > have) base = have;
       if (base <= 0n) throw new Error("Nothing to trade.");
@@ -464,7 +469,7 @@ export function useCurveCoin(mintText: string) {
       };
       const before = t.side === "buy" && pairMint ? member.held(pairMint) : null;
       const res = t.side === "buy" ? await member.buy(mint, base, slip, `Bought ${tk}`, onPiece) : await member.sell(mint, base, slip, `Sold ${tk}`, onPiece, reserves ?? undefined);
-      await after(res, t.side);
+      await refreshAfterTrade(res, t.side);
       const { landed, refused, unknown } = res;
       if (!refused.length && !unknown.length) {
         const less = t.side === "buy" ? spentLess(member, mint, res, base) : null;
@@ -479,7 +484,7 @@ export function useCurveCoin(mintText: string) {
       if (unknown.length) parts.push(`${unknown.length} not confirmed yet: rescan your ring later`);
       throw new Error(parts.join("; "));
     },
-    [member, mint, data, after, reserves, pairMint, unit],
+    [member, mint, data, refreshAfterTrade, reserves, pairMint, unit],
   );
 
   // the curve's figures in $, in SOL while there's no rate (a pair coin's always are in $)
@@ -601,8 +606,7 @@ export function useCurveCoin(mintText: string) {
       onAmount: (_s: Side, v: string) => setAmount(String(v)),
       onPreset: (v: string) => {
         if (!v.endsWith("%")) return setAmount(v);
-        const part = (balance.tokens * BigInt(Math.round(Number(v.slice(0, -1))))) / 100n;
-        setAmount(String(Number(part) / TOKEN));
+        setAmount(presetText(balance.tokens, Number(v.slice(0, -1))));
       },
       onSlippage: (v: string) => setSlippage(String(v).endsWith("%") ? String(v) : `${v}%`),
       onTrade: (s: Side, v: string) => void trade(s, s === "buy" ? lamportsOf(String(v)) : partOf(String(v), balance.tokens)),
@@ -619,7 +623,6 @@ export function useCurveCoin(mintText: string) {
         tk: c ? `$${c.symbol}` : "",
         keyBalance: solOf(balance.sol),
         priceSol: solPrice,
-        priceUsd: null,
         holdingSol,
         position,
         staked: Number(balance.staked) / TOKEN,

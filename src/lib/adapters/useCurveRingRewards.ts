@@ -8,10 +8,8 @@ import type { Address } from "@solana/kit";
 import { coinHref } from "@/lib/curve/links";
 import * as ring from "@/lib/curve/ring.mjs";
 import type { Reserves, StakeAccount } from "@/lib/curve/ring.mjs";
-import * as pairs from "@/lib/curve/pairs.mjs";
 import type { Pool } from "@/lib/curve/pairs.mjs";
-import { CLAIM_FLOOR, curveSdk, errorText, readCoin, readPairPool, type MemberRing } from "@/lib/curve/member";
-import { KEY_SEND_FEE } from "@/lib/curve/relay";
+import { claimFloor, curveSdk, readCoin, readPairPool, type MemberRing } from "@/lib/curve/member";
 import { heldText } from "@/lib/curve/amounts";
 import { rewardsTo } from "@/lib/curve/fees";
 import { feeText } from "@/lib/curve/opening";
@@ -19,13 +17,11 @@ import { profileHref, redirectWords, type RedirectKind } from "@/lib/curve/redir
 import { usePoll } from "@/lib/hooks";
 import * as F from "@/lib/format";
 import { solscanAccount, solscanTx } from "@/lib/network";
-import { PAIRS, pairUnit, SOL_UNIT, sums, unitMoney, unitOf, unitText, type ApiCoin, type Unit } from "./shared";
+import { PAIRS, pairUnit, runAction, SOL_UNIT, sumsText, unitMoney, unitOf, unitText, type ActionStatus, type ApiCoin, type Unit } from "./shared";
 import { claimCreator, loanRow, repayLoan } from "./useCurveRewards";
 
 const HISTORY = 50;
 const sum = (list: { amount: bigint }[]) => list.reduce((t, p) => t + p.amount, 0n);
-
-type Status = { tone: "busy" | "done" | "failed"; text: string; href: string | null } | null;
 
 // null with no ring open, or until the ring has a stake or a coin of its own
 export type RingRewardsProps = {
@@ -42,7 +38,7 @@ export type RingRewardsProps = {
   loans?: (ReturnType<typeof loanRow> & { tk: string; name: string; img: string | null; mono: string; href: string })[];
   loansNote?: string | null;
   historyNote: string | null;
-  status: Status;
+  status: ActionStatus;
 } | null;
 
 export function useCurveRingRewards(o: { member: MemberRing | null; board: ApiCoin[] | null; rate: number | null; version: number; touch: () => void }) {
@@ -52,7 +48,7 @@ export function useCurveRingRewards(o: { member: MemberRing | null; board: ApiCo
   const [pools, setPools] = useState<Map<string, Pool>>(new Map());
   const [accounts, setAccounts] = useState<Map<string, StakeAccount | null>>(new Map());
   const [busy, setBusy] = useState<string | null>(null);
-  const [status, setStatus] = useState<Status>(null);
+  const [status, setStatus] = useState<ActionStatus>(null);
   const [ticks, tick] = useState(0);
 
   const mine = useMemo(() => {
@@ -99,21 +95,15 @@ export function useCurveRingRewards(o: { member: MemberRing | null; board: ApiCo
     return () => clearInterval(t);
   }, [keys]);
 
-  // a claim or a pay back: busy on key + its status, its end status (or the error's), then the refresh
+  // a claim or a pay back, then the refresh
   const act = useCallback(
-    async (key: string, text: string, work: (m: MemberRing) => Promise<NonNullable<Status>>) => {
+    async (key: string, text: string, work: (m: MemberRing) => Promise<NonNullable<ActionStatus>>) => {
       if (!member) return;
-      setBusy(key);
-      setStatus({ tone: "busy", text, href: null });
-      try {
-        setStatus(await work(member));
-      } catch (e) {
-        setStatus({ tone: "failed", text: errorText(e), href: null });
-      } finally {
-        setBusy(null);
+      const done = () => {
         touch();
         void read().catch(() => {});
-      }
+      };
+      await runAction({ setBusy, setStatus, done }, key, text, () => work(member));
     },
     [member, touch, read],
   );
@@ -150,7 +140,7 @@ export function useCurveRingRewards(o: { member: MemberRing | null; board: ApiCo
       const rw = coins.get(s.mint)?.rewards;
       return st && rw ? ring.stakeOwed(st, rw, now) : null;
     });
-    const earned = owed.some((x) => x === null) ? null : sums(active.map((s, i) => ({ amount: owed[i] ?? 0n, unit: unitAt(s.mint) })));
+    const earned = owed.some((x) => x === null) ? null : sumsText(active.map((s, i) => ({ amount: owed[i] ?? 0n, unit: unitAt(s.mint) })));
     const stakes = active.map((s, i) => {
       const c = coin(s.mint);
       const st = accounts.get(s.key);
@@ -198,10 +188,8 @@ export function useCurveRingRewards(o: { member: MemberRing | null; board: ApiCo
           claimable.push({ amount: held, unit: u });
           stats.push({ label: "Claimed", value: unitText(paid, u) }, { label: "Claimable", value: r ? unitText(held, u) : none });
           if (cr && (r || !coins.has(mint))) {
-            // member.claim's: over twice its relay fee, a pair coin's in the pair coin
             const p = pairOf(mint);
-            const pool = p && pools.get(p.mint);
-            const least = !p ? CLAIM_FLOOR : pool ? 2n * pairs.feeInPair(pool, p.mint, KEY_SEND_FEE) : null;
+            const least = claimFloor(p?.mint, p && pools.get(p.mint));
             const can = busy === null && !!r && least !== null && held > least;
             claim = { amount: unitText(held, u), can, label: busy === mint ? "Claiming" : "Claim", onClaim: can ? () => void claimRewards(mint as Address, c.symbol, u) : undefined };
           }
@@ -237,11 +225,11 @@ export function useCurveRingRewards(o: { member: MemberRing | null; board: ApiCo
       key: h.key, time: F.dayTime(h.at), ago: `${F.ago(h.at, nowMs)} ago`, kind: h.kind, tk: h.tk, text: h.text, amount: unitText(h.amount, unitAt(h.mint)), href: h.sig ? solscanTx(h.sig) : null,
     }));
 
-    const paidToStakes = sums(mine.stakes.map((s) => ({ amount: sum([...s.payouts.values()]), unit: unitAt(s.mint) })));
+    const paidToStakes = sumsText(mine.stakes.map((s) => ({ amount: sum([...s.payouts.values()]), unit: unitAt(s.mint) })));
     const totals: { label: string; value: string }[] = [];
     if (stakes.length) totals.push({ label: "Earned, not paid yet", value: earned ?? "…" });
     if (mine.stakes.length) totals.push({ label: "Paid to you", value: paidToStakes });
-    if (mine.creators.length) totals.push({ label: "Claimed", value: sums(claimed) }, { label: "Claimable", value: sums(claimable) });
+    if (mine.creators.length) totals.push({ label: "Claimed", value: sumsText(claimed) }, { label: "Claimable", value: sumsText(claimable) });
     // a pair coin's stakes get paid from its own least on
     const pairMin = active.map((s) => byMint.get(s.mint)?.pair).find((p) => !!p);
 

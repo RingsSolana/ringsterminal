@@ -3,19 +3,17 @@
 // needs that key as its RINGS_CURVE_RELAYER_KEY after this.
 //   node scripts/curve-relayer-devnet.mjs --check   says who the config names and what each holds: sends nothing
 //   node scripts/curve-relayer-devnet.mjs
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, writeFileSync } from "node:fs";
 import { generateKeyPairSync } from "node:crypto";
-import { createKeyPairSignerFromBytes } from "@solana/kit";
 import "./curve-devnet-id.mjs";
 import { CONFIG, CURVE, readConfig, setRelayerIx } from "./curve-ring.mjs";
 import { sol } from "./curve-bits.mjs";
-import { deployerSigner, devnetRpc, heliusKey, sendSigned, signedTx, transfer } from "./curve-e2e.mjs";
+import { deployerSigner, devnetRpc, heliusKey, sendSigned, signedTx, signerOf, transfer } from "./curve-e2e.mjs";
 
 const { KEY } = heliusKey();
 const rpc = await devnetRpc(KEY);
 
 const keys = (name) => new URL(`../../onchain/.keys/${name}`, import.meta.url);
-const load = async (name) => createKeyPairSignerFromBytes(Uint8Array.from(JSON.parse(readFileSync(keys(name), "utf8"))));
 const FLOAT = 300_000_000n;
 const balance = async (k) => (await rpc.getBalance(k, { commitment: "confirmed" }).send()).value;
 const named = async () => {
@@ -35,7 +33,7 @@ if (!existsSync(keys(FILE))) {
   }
 }
 const deployer = await deployerSigner();
-const relayer = existsSync(keys(FILE)) ? await load(FILE) : undefined;
+const relayer = existsSync(keys(FILE)) ? await signerOf(keys(FILE)) : undefined;
 console.log("program", CURVE, "| deployer", deployer.address, sol(await balance(deployer.address)), "| relayer key", relayer?.address ?? "none", relayer ? sol(await balance(relayer.address)) : "", "| the config names", await named());
 const ixs = [];
 const has = check ? FLOAT : await balance(relayer.address);

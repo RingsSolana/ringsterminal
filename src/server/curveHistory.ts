@@ -11,7 +11,7 @@ import { gunzip, gzip } from "node:zlib";
 import { isSolanaError, SOLANA_ERROR__RPC__TRANSPORT_HTTP_ERROR, type createSolanaRpc, type Signature } from "@solana/kit";
 import * as ring from "@/lib/curve/ring.mjs";
 import type { HistoryRecord } from "@/lib/curve/ring.mjs";
-import { warnEvery } from "@/server/http";
+import { sleep, timeout, warnEvery } from "@/server/http";
 
 type Rpc = ReturnType<typeof createSolanaRpc>;
 
@@ -60,9 +60,6 @@ export type CurveLog = {
 
 const pack = promisify(gzip);
 const unpack = promisify(gunzip);
-// shared w/ curve.ts and curveFaucet.ts
-export const sleep = (ms: number) => new Promise<undefined>((r) => setTimeout(r, ms));
-export const timeout = (ms: number) => ({ abortSignal: AbortSignal.timeout(ms) }); // rpc .send() option
 
 // ---------------------------------------------------------------- the file ----
 
@@ -205,7 +202,8 @@ function waitFor(log: CurveLog, list: Awaited<ReturnType<typeof listSignatures>>
   skip(log, skips);
 }
 
-type Got = { tx?: ring.RpcCurveTx; why?: string };
+type Got = { tx?: ring.LandedCurveTx; why?: string };
+const landed = (tx: ring.RpcCurveTx | null): tx is ring.LandedCurveTx => !!tx?.meta?.innerInstructions && !!tx.meta.logMessages;
 
 // txs as the node has them, or why not. `down` once AT_ONCE in a row failed, the rest aren't asked for then
 async function readTransactions(rpc: Rpc, sigs: string[]): Promise<{ got: Got[]; down: boolean }> {
@@ -219,7 +217,7 @@ async function readTransactions(rpc: Rpc, sigs: string[]): Promise<{ got: Got[];
           rpc.getTransaction(sig as Signature, { encoding: "json", maxSupportedTransactionVersion: 1, commitment: "confirmed" }).send(timeout(15_000)),
         );
         failed = 0;
-        if (tx?.meta?.innerInstructions && tx.meta.logMessages) return { tx };
+        if (landed(tx)) return { tx };
       } catch (e) {
         failed++;
         return { why: (e as Error).message };

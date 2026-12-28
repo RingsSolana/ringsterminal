@@ -12,7 +12,7 @@ export interface Redirect {
   id: string;
   name: string; // handle without the @, "" for a wallet
 }
-// plus the lamports paid out so far and the account's avatar
+// plus what's been paid out so far, in the coin's unit (lamports, or the pair coin's), and the account's avatar
 export type RedirectPaid = Redirect & { paid: string; avatar: string | null };
 
 // test before decoding anything, decoding time grows with the square of the length

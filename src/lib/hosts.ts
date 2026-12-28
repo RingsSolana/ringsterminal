@@ -10,16 +10,21 @@
 // (src/app/terminal).
 export type Site = "home" | "otc" | "launch" | "curve" | "dex" | "terminal" | "governance";
 const PREFIXES: Record<Exclude<Site, "home">, string> = { otc: "otc.", launch: "launch.", curve: "curve.", dex: "dex.", terminal: "terminal.", governance: "governance." };
+// ^(otc\.|launch\.|...) at the start of a host. both lists below come from PREFIXES, so a new site can't be left out
+// of keyHostOf (its people would get other keys)
+const prefixed = (list: string[]) => new RegExp(`^(${list.map((p) => p.replace(".", "\\.")).join("|")})`);
+const SITE_PREFIX = prefixed(["www.", ...Object.values(PREFIXES)]);
+const KEY_PREFIX = prefixed([...Object.values(PREFIXES), "api."]);
 
 // numeric hosts (127.0.0.1:3100) can't take a site prefix, siteOf counts them as the desk
 export const isIpHost = (host: string) => /^\d{1,3}(\.\d{1,3}){3}(:\d+)?$/.test(host) || host.startsWith("[");
 
 // host minus its site prefix (and www.), what links between the sites are built on
-export const baseHost = (host: string) => host.toLowerCase().replace(/^(www\.|otc\.|launch\.|curve\.|dex\.|terminal\.|governance\.)/, "");
+export const baseHost = (host: string) => host.toLowerCase().replace(SITE_PREFIX, "");
 
 // the host the Rings keys are derived for: site prefix dropped but www. KEPT. keys on www.rings.run are derived for
 // "www.rings.run", dropping it would hand those people new keys
-export const keyHostOf = (host: string) => host.toLowerCase().replace(/^(otc\.|launch\.|curve\.|dex\.|terminal\.|governance\.|api\.)/, "");
+export const keyHostOf = (host: string) => host.toLowerCase().replace(KEY_PREFIX, "");
 
 /** Which site a host is. Numeric hosts and www. count as the desk (otc). */
 export function siteOf(host: string): Site {

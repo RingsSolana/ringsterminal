@@ -28,7 +28,7 @@ const BUY = 20_000_000n;
 const FIRST = 10_000_000n;
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 let failed = false;
-const check = (ok, what) => {
+const check = (what, ok) => {
   if (!ok) {
     failed = true;
     log("NOT AS EXPECTED:", what);
@@ -52,7 +52,7 @@ async function sent(ix, extra) {
 const refused = async (label, r, want) => {
   const hit = r.status >= 400 && (r.error === want || r.code === want);
   log(`refused ${label}:`, hit ? want : `NOT AS EXPECTED: ${r.status} ${r.error} ${r.code ?? ""}`);
-  check(hit, `${label} refused with ${want}`);
+  check(`${label} refused with ${want}`, hit);
   return r;
 };
 
@@ -141,7 +141,7 @@ let s = await curveNow(A.c);
 let row = await rowWhen(A.mint, (x) => x.feeBps === OWN_A);
 log("creator's coin at +2% made:", short(A.mint), "| fee", s.fee_bps, "bps | kind", s.rewards?.kind, "| its key the payment's:", s.rewards?.key === pay.terms.key, "| the board:", row?.feeBps, row?.rewards);
 must(s.fee_bps === OWN_A && OWN_A === 350 && s.rewards?.kind === CREATOR && s.rewards.key === pay.terms.key, "a creator's coin at 3.5% on chain");
-check(row?.feeBps === OWN_A && row?.rewards === "creator", "the board knows its 3.5%");
+check("the board knows its 3.5%", row?.feeBps === OWN_A && row?.rewards === "creator");
 
 /** Trades through the relay, each checked at `bps`, and the coin's books after them. */
 async function trade(coin, label, bps, pieces, book) {
@@ -155,8 +155,8 @@ async function trade(coin, label, bps, pieces, book) {
   const reward = sum(evs.map((ev) => ev.reward));
   const rings = sum(evs.map((ev) => ev.fee - ev.reward));
   log(`${label}: ${evs.length} piece(s) | SOL`, sol(sum(evs.map((ev) => ev.sol))), "| fee", sol(sum(evs.map((ev) => ev.fee))), "| to the coin's payee", sol(reward), "| to Rings", sol(rings));
-  check(evs.every((ev) => splitOk(ev, bps)), `${label}: each piece paid ${bps / 100}%, 0.8% of it to Rings`);
-  check(now.rewards.held - was.rewards.held === reward && now.fees_owed - was.fees_owed === rings, `${label}: the chain's books`);
+  check(`${label}: each piece paid ${bps / 100}%, 0.8% of it to Rings`, evs.every((ev) => splitOk(ev, bps)));
+  check(`${label}: the chain's books`, now.rewards.held - was.rewards.held === reward && now.fees_owed - was.fees_owed === rings);
 }
 const buy = async (coin, label, bps, amount) =>
   trade(coin, label, bps, await C.buyInPieces({ c: coin.c, curve: tradingAt(await curveNow(coin.c), (await clock()) - 2), amount, relayer }), (p, logs) => C.bought(p, logs, coin.mint));
@@ -179,8 +179,8 @@ row = await rowWhen(B.mint, (x) => x.feeBps === OWN_B);
 log("floor coin at +1% made with a first buy:", short(B.mint), "| fee", s.fee_bps, "bps | kind", s.rewards?.kind, "| the first buy's fee", sol(firstEv.fee), "of", sol(firstEv.sol),
   "| to the floor", sol(firstEv.reward), "| floor on chain", sol(s.rewards?.held ?? 0n), "| the board:", row?.feeBps, row?.rewards);
 must(s.fee_bps === OWN_B && OWN_B === 250 && s.rewards?.kind === FLOOR, "a floor coin at 2.5% on chain");
-check(splitOk(firstEv, OWN_B) && s.rewards.held === firstEv.reward && firstEv.sol === FIRST, "the first buy paid 2.5%, its 1.7% the floor");
-check(row?.feeBps === OWN_B && row?.rewards === "floor", "the board knows its 2.5%");
+check("the first buy paid 2.5%, its 1.7% the floor", splitOk(firstEv, OWN_B) && s.rewards.held === firstEv.reward && firstEv.sol === FIRST);
+check("the board knows its 2.5%", row?.feeBps === OWN_B && row?.rewards === "floor");
 await buy(B, "a buy", OWN_B, BUY);
 await sell(B, "a sale of all of it", OWN_B, C.balance(B.mint));
 
@@ -197,8 +197,8 @@ row = await rowWhen(D.mint, (x) => x.feeBps === OWN_D);
 log("creator's coin at +3% made with a first buy:", short(D.mint), "| fee", s.fee_bps, "bps | kind", s.rewards?.kind, "| its key the payment's:", s.rewards?.key === pay.terms.key,
   "| the first buy's fee", sol(ownEv.fee), "of", sol(ownEv.sol), "| to the creator", sol(ownEv.reward), "| held on chain", sol(s.rewards?.held ?? 0n), "| the board:", row?.feeBps, row?.rewards);
 must(s.fee_bps === OWN_D && OWN_D === 450 && s.rewards?.kind === CREATOR && s.rewards.key === pay.terms.key, "a creator's coin at 4.5% on chain");
-check(splitOk(ownEv, OWN_D) && s.rewards.held === ownEv.reward && ownEv.sol === FIRST, "the first buy paid 4.5%, its 3.7% the creator's");
-check(row?.feeBps === OWN_D && row?.rewards === "creator", "the board knows its 4.5%");
+check("the first buy paid 4.5%, its 3.7% the creator's", splitOk(ownEv, OWN_D) && s.rewards.held === ownEv.reward && ownEv.sol === FIRST);
+check("the board knows its 4.5%", row?.feeBps === OWN_D && row?.rewards === "creator");
 await sell(D, "a sale of all of it", OWN_D, C.balance(D.mint));
 
 // ---- her SOL out, the relayer's books, the coins closed.
@@ -218,10 +218,10 @@ for (const coin of [A, B, D]) {
     onBoard = (await api("/api/curve/coins")).coins.some((x) => x.mint === coin.mint);
   }
   log("closed", short(coin.mint), "| its accounts paid", sol(closed?.sol ?? 0n), "SOL | on the board:", onBoard);
-  check(!!closed && !onBoard, `${short(coin.mint)} closed and off the board`);
+  check(`${short(coin.mint)} closed and off the board`, !!closed && !onBoard);
 }
 const end = await balance(deployer.address);
 log("relayed", relayed.length, "transactions; the relayer's balance change across them:", net, "| devnet SOL spent:", sol(start - end), "| deployer has", sol(end));
-check(net >= 0n, "the relayer never paid for anyone");
+check("the relayer never paid for anyone", net >= 0n);
 log(failed ? "SOME CHECKS FAILED" : "ALL PASSED");
 process.exit(failed ? 1 : 0);

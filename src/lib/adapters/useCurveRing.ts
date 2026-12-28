@@ -46,12 +46,12 @@ const inTime = (ms: number) => {
 const WALLET_KEEP = 1_000_000n;
 const READ_WAIT = 30_000;
 // every digit, typed amounts get checked against these. decimals: SOL's unless it's a pair coin
-const exactSol = (l: bigint, decimals = 9) => {
+const exactText = (l: bigint, decimals = 9) => {
   const one = 10n ** BigInt(decimals);
   return `${l / one}.${String(l % one).padStart(decimals, "0")}`.replace(/\.?0+$/, "");
 };
 // exact decimal parse, no floats involved. extra digits past the last place are dropped
-const exactLamports = (v: string, decimals = 9) => {
+const exactUnits = (v: string, decimals = 9) => {
   const m = new RegExp(`^(\\d*)\\.?(\\d{0,${decimals}})\\d*$`).exec(v.replace(/,/g, "").trim());
   return m ? BigInt(m[1] || 0) * 10n ** BigInt(decimals) + BigInt(m[2].padEnd(decimals, "0")) : 0n;
 };
@@ -184,7 +184,7 @@ export function useCurveRing() {
   useEffect(() => {
     if (!member) return;
     // sets the values, returns true while some opening fee still falls
-    const value = () => {
+    const revalue = () => {
       const now = member.chainNow();
       const out: Record<string, bigint> = {};
       for (const { mint, amount, r } of held) {
@@ -200,9 +200,9 @@ export function useCurveRing() {
       setValues(out);
       return held.some(({ r }) => r?.opening && !r.bonded && now < Number(r.created_at) + r.opening.seconds);
     };
-    if (!value()) return;
+    if (!revalue()) return;
     const t = setInterval(() => {
-      if (!value()) clearInterval(t);
+      if (!revalue()) clearInterval(t);
     }, 1000);
     return () => clearInterval(t);
   }, [member, held, pools]);
@@ -223,7 +223,7 @@ export function useCurveRing() {
       const pair = pairCalled(addAsset);
       const asset = pair ? address(pair.mint) : SOL_MINT;
       const shown = (v: bigint) => (pair ? unitText(v, pairUnit(pair), 4) : F.sol(v, 4));
-      const units = exactLamports(amount, pair ? pair.decimals : 9);
+      const units = exactUnits(amount, pair ? pair.decimals : 9);
       const s = rings.session;
       if (!member || !s || units === 0n) return;
       let pieces: Action["pieces"] = [];
@@ -294,8 +294,8 @@ export function useCurveRing() {
     async (amount: string, to: string) => {
       const pair = pairCalled(outAsset);
       const unit = pair ? pairUnit(pair) : SOL_UNIT;
-      const lamports = exactLamports(amount, unit.decimals);
-      if (!member || lamports === 0n) return;
+      const units = exactUnits(amount, unit.decimals);
+      if (!member || units === 0n) return;
       let dest;
       try {
         dest = address(to.trim());
@@ -305,19 +305,19 @@ export function useCurveRing() {
       let pieces: Action["pieces"] = [];
       setAction({ ...IDLE, kind: "exit", state: "proving", summary: "Proving the exit" });
       try {
-        const text = `Took ${unitText(lamports, unit, 4)} out`;
+        const text = `Took ${unitText(units, unit, 4)} out`;
         const onPiece = (u: PieceUpdate) => {
           pieces = pieceView(pieces, u, unit);
           setAction((a) => ({ ...a, state: u.state === "proving" ? "proving" : "sending", summary: "Sending", pieces }));
         };
-        const res = pair ? await member.exitPair(dest, pair.mint, lamports, text, onPiece) : await member.exit(dest, lamports, text, onPiece);
+        const res = pair ? await member.exitPair(dest, pair.mint, units, text, onPiece) : await member.exit(dest, units, text, onPiece);
         touch();
         const out = res.landed.length;
         const all = out + res.refused.length + res.unknown.length;
         // the field keeps only what didn't go, so "Try again" can't take out twice what already left
         const missed = res.unknown.length ? 0n : res.refused.reduce((s, r) => s + r.amount, 0n);
-        setAmounts((a) => ({ ...a, exit: missed ? exactSol(missed, unit.decimals) : "" }));
-        if (!res.refused.length && !res.unknown.length) setAction((a) => ({ ...a, state: "done", summary: `${unitText(lamports - res.kept, unit, 4)} out to ${F.shortAddress(dest)}${res.kept ? "; the rest is too small for its own fee and stays in your ring" : ""}`, href: res.landed[0] ? solscanTx(res.landed[0].sig) : null }));
+        setAmounts((a) => ({ ...a, exit: missed ? exactText(missed, unit.decimals) : "" }));
+        if (!res.refused.length && !res.unknown.length) setAction((a) => ({ ...a, state: "done", summary: `${unitText(units - res.kept, unit, 4)} out to ${F.shortAddress(dest)}${res.kept ? "; the rest is too small for its own fee and stays in your ring" : ""}`, href: res.landed[0] ? solscanTx(res.landed[0].sig) : null }));
         // never "failed" here, its "Try again" would resend the whole amount while a piece might already be out
         else if (res.unknown.length) setAction((a) => ({ ...a, state: "done", summary: `${out} of ${all} pieces out; ${res.unknown.length} not confirmed yet: rescan your ring later to see whether ${res.unknown.length === 1 ? "it" : "they"} left.`, href: res.landed[0] ? solscanTx(res.landed[0].sig) : null }));
         else setAction((a) => ({ ...a, state: "failed", summary: `${out} of ${all} pieces out; the rest stays in your ring.`, error: res.refused[0].error.message }));
@@ -387,12 +387,12 @@ export function useCurveRing() {
     const solHeld = member?.sol() ?? 0n;
     const fee = 10_000n; // lamports, a rough relay fee
     // a pair coin balance, worth what its pool gives in SOL for it
-    const paid = all.flatMap((c) => {
+    const pairBalances = all.flatMap((c) => {
       const p = PAIRS.get(c.mint);
       const pool = p && pools.get(p.mint);
       return p ? [{ pair: p, unit: pairUnit(p), amount: c.amount, sol: pool ? pairs.quotePool(pool, p.mint, c.amount) : null }] : [];
     });
-    const outPair = paid.find((x) => x.pair.symbol === outAsset);
+    const outPair = pairBalances.find((x) => x.pair.symbol === outAsset);
     const exitMax = outPair ? outPair.amount : solHeld;
     const outDecimals = outPair ? outPair.unit.decimals : 9;
     // what an activity's coin counts in, a pair coin's curve and floor pay in its pair coin
@@ -403,18 +403,18 @@ export function useCurveRing() {
     // the add card: SOL, or a pair coin w/ its own fee once it's read (a wallet keeps none of a coin, the fees are SOL)
     const addPair = pairCalled(addAsset);
     const addUnit = addPair ? pairUnit(addPair) : SOL_UNIT;
-    const inPair = addPair && addHeld?.mint === addPair.mint ? addHeld : null;
-    const addFee = addPair ? (inPair?.fee ?? null) : fee;
+    const addPairHeld = addPair && addHeld?.mint === addPair.mint ? addHeld : null;
+    const addFee = addPair ? (addPairHeld?.fee ?? null) : fee;
     const shown = (v: bigint) => (addPair ? unitText(v, addUnit, 4) : F.sol(v, 4));
-    const walletHas = addPair ? (inPair?.wallet ?? null) : walletSol;
-    const ringsHas = addPair ? (inPair?.rings ?? null) : ringsSol;
+    const walletHas = addPair ? (addPairHeld?.wallet ?? null) : walletSol;
+    const ringsHas = addPair ? (addPairHeld?.rings ?? null) : ringsSol;
     // what can go in: the Rings balance plus the wallet minus what it keeps, less the relay fee twice for margin
     const keep = addPair ? 0n : WALLET_KEEP + (accountSol === null || accountSol < ACCOUNT_FEE_FLOAT / 2n ? ACCOUNT_FEE_FLOAT : 0n);
     const fromWallet = walletHas !== null && walletHas > keep ? walletHas - keep : 0n;
     const fromRings = ringsHas ?? 0n;
     const margin = (addFee ?? 0n) * 2n;
     const entryMax = fromRings + fromWallet > margin ? fromRings + fromWallet - margin : 0n;
-    const want = exactLamports(amounts.entry, addUnit.decimals);
+    const want = exactUnits(amounts.entry, addUnit.decimals);
     const ringsPart = want + (addFee ?? 0n) < fromRings ? want + (addFee ?? 0n) : fromRings;
     const walletPart = want + (addFee ?? 0n) - ringsPart;
     const route =
@@ -443,14 +443,14 @@ export function useCurveRing() {
             href: coinHref(c.mint),
           };
         }),
-        pairs: paid.map((x) => ({ tk: x.pair.symbol, img: logoOf(x.pair.symbol), amount: unitText(x.amount, x.unit, 2), valueSol: x.sol === null ? null : F.sol(x.sol, 4) })),
+        pairs: pairBalances.map((x) => ({ tk: x.pair.symbol, img: logoOf(x.pair.symbol), amount: unitText(x.amount, x.unit, 2), valueSol: x.sol === null ? null : F.sol(x.sol, 4) })),
       },
       add: {
         walletSol: walletSol === null ? null : F.sol(walletSol, 4),
         // null = still locked, which the SOL read says
         ringsBalance: ringsSol === null ? null : ringsHas === null ? "—" : shown(ringsHas),
         minEntry: addPair ? `0.01 ${addPair.symbol}` : "0.001 SOL",
-        entryMax: (walletHas === null && ringsHas === null) || addFee === null ? null : `${exactSol(entryMax, addUnit.decimals)} ${addUnit.symbol}`,
+        entryMax: (walletHas === null && ringsHas === null) || addFee === null ? null : `${exactText(entryMax, addUnit.decimals)} ${addUnit.symbol}`,
         overMsg: `Up to ${shown(entryMax)}${!addPair && walletSol ? `: ${F.sol(keep, 4)} stays in your wallet for network fees.` : "."}`,
         route,
         ...(addPair ? { wallet: walletHas === null ? "—" : shown(walletHas), note: `Its relay fee is paid in ${addPair.symbol}. The network fees are paid in SOL from your wallet.` } : {}),
@@ -458,10 +458,10 @@ export function useCurveRing() {
       },
       out: {
         to: rings.address ?? "",
-        max: `${exactSol(exitMax, outDecimals)} ${outPair ? outPair.pair.symbol : "SOL"}`,
+        max: `${exactText(exitMax, outDecimals)} ${outPair ? outPair.pair.symbol : "SOL"}`,
         asset: outPair ? outPair.pair.symbol : "SOL",
-        assets: ["SOL", ...paid.map((x) => x.pair.symbol)],
-        logos: Object.fromEntries(["SOL", ...paid.map((x) => x.pair.symbol)].map((tk) => [tk, logoOf(tk)])),
+        assets: ["SOL", ...pairBalances.map((x) => x.pair.symbol)],
+        logos: Object.fromEntries(["SOL", ...pairBalances.map((x) => x.pair.symbol)].map((tk) => [tk, logoOf(tk)])),
       },
       onOutAsset: (asset: string) => {
         setOutAsset(asset === "SOL" || PAIRS.size === 0 ? "SOL" : asset);
@@ -496,7 +496,7 @@ export function useCurveRing() {
       onAmount: (what: "entry" | "exit", value: string) => setAmounts((a) => ({ ...a, [what]: String(value) })),
       onMax: (what: "entry" | "exit") => {
         const max = what === "entry" ? entryMax : exitMax;
-        setAmounts((a) => ({ ...a, [what]: exactSol(max, what === "entry" ? addUnit.decimals : outDecimals) }));
+        setAmounts((a) => ({ ...a, [what]: exactText(max, what === "entry" ? addUnit.decimals : outDecimals) }));
       },
       onRescan: () => void rescan(),
       onForget: () => void close(),

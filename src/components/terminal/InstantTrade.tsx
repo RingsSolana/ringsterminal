@@ -128,7 +128,6 @@ export type InstantTradeProps = {
   tk: string;
   keyBalance: number; // SOL in the ring
   priceSol: number; // for a sell's SOL value and "Sell init."
-  priceUsd: number | null;
   position?: { tokens: number; boughtSol: number; soldSol: number } | null;
   // undefined while the ring isn't open. pct = a sell's share of the holding, progress() gets the piece updates for
   // the note. a `note` in the answer is shown instead of the usual "Bought with ..."
@@ -353,7 +352,7 @@ export function InstantTradePanel(props: InstantTradeProps) {
     if (k.length === 2) Object.assign(s, { width: c, height: c, [k[0] === "n" ? "top" : "bottom"]: 0, [k[1] === "w" ? "left" : "right"]: 0 });
     return s;
   };
-  const tokUsd = props.priceUsd == null ? null : holding * props.priceUsd, tokSol = props.holdingSol ?? (pos?.tokens ?? 0) * props.priceSol;
+  const tokSol = props.holdingSol ?? (pos?.tokens ?? 0) * props.priceSol;
   const pnl = pos ? pos.soldSol + tokSol - pos.boughtSol : 0, pnlPct = pos && pos.boughtSol > 0 ? (pnl / pos.boughtSol) * 100 : 0;
   // never bought the coin = no profit to show
   const noBasis = !(pos && pos.boughtSol > 0);
@@ -434,9 +433,8 @@ export function InstantTradePanel(props: InstantTradeProps) {
                   <span style={{ whiteSpace: "nowrap" }}>{[staked > 0 && `${F.compact(staked)} staked`, locked > 0 && `${F.compact(locked)} locked`].filter(Boolean).join(" · ")}</span>
                 </span>
               ) : (
-                <span style={{ marginLeft: "auto", color: "var(--grey)", fontSize: 12, ...mono }} title={tokUsd == null ? `Your ${props.tk}: tokens, what they sell for in SOL` : `Your ${props.tk}: tokens, dollars, SOL`}>
-                  {whole(holding)} {props.tk}
-                  {tokUsd == null ? null : ` · $${tokUsd >= 1 ? tokUsd.toFixed(0) : tokUsd.toFixed(2)}`} · {fine(tokSol)}
+                <span style={{ marginLeft: "auto", color: "var(--grey)", fontSize: 12, ...mono }} title={`Your ${props.tk}: tokens, what they sell for in SOL`}>
+                  {whole(holding)} {props.tk} · {fine(tokSol)}
                 </span>
               )}
             </div>

@@ -18,7 +18,7 @@ import {
 import { SOL_MINT } from "@heliuslabs/spr";
 import "./curve-devnet-id.mjs";
 import {
-  CREATOR, CURVE, KEY_MESSAGE, RingWallet, closeCurveIx, createCost, createIx, curveAccounts, feeFor, rewardsEvent, tradingAt,
+  CREATOR, CURVE, KEY_MESSAGE, RingWallet, SIGNATURE_FEE, closeCurveIx, createCost, createIx, curveAccounts, feeFor, rewardsEvent, tradingAt,
 } from "./curve-ring.mjs";
 import { fund } from "./curve-fund.mjs";
 import { png, short, sleep, sol } from "./curve-bits.mjs";
@@ -26,7 +26,7 @@ import { deployerSigner, historyOf, keyRelayer, notRefused, onCrash, relayKit, s
 
 const ORIGIN = process.argv[2] ?? "http://127.0.0.1:3101";
 const STAND = process.argv[3] ?? "http://127.0.0.1:3131";
-const KEY_SEND = 10_000n;
+const KEY_SEND = 2n * SIGNATURE_FEE;
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 const fail = (what) => {
   console.error("FAILED:", what);

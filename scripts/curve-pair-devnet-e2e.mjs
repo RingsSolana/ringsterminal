@@ -11,27 +11,20 @@
 // pair coins can't be closed, so their accts stay. a site on the same program (3101) may boost the floor coin too
 //   node scripts/curve-pair-devnet-e2e.mjs
 import { randomBytes } from "node:crypto";
-import {
-  AccountRole,
-  generateKeyPairSigner,
-  getAddressEncoder,
-  getBase64EncodedWireTransaction,
-  getSignatureFromTransaction,
-  signTransaction,
-} from "@solana/kit";
+import { AccountRole, generateKeyPairSigner, getAddressEncoder, signTransaction } from "@solana/kit";
 import { SOL_MINT } from "@heliuslabs/spr";
 import { getCreateSplInterfaceInstructionAsync } from "@heliuslabs/spr/instructions";
 import "./curve-devnet-id.mjs";
 import {
-  CONFIG, CURVE, LOADER, MAX_RELAY_FEE, NATIVE_MINT, OWNER, RATE_ONE, ROUTE, RingWallet, TOKEN, TOTAL_SUPPLY, WSOL, boostEvents, boostIx, buyIx, buyPairIx,
-  claimCreatorPairIx, claimEvent, claimFeesPairIx, createAndBuyPairIx, createCost, createPairIx, createdEvent, curveAccounts, exitPairIxs, exitVault,
-  handInPairIx, handedInEvent, keySignature, keySignedTx, loanAddress, openTokenAccountIx, pairAddress, pairedEvent, payoutChain, payoutPairIx, pda, quoteBuy,
-  quoteHandIn, quoteBoost, quoteLoan, quoteSell, readConfig, readCurve, readPair, relayCost, repaidEvent, sellPairIx, stakeAddress, swappedEvent,
+  BOOST_SECONDS, CONFIG, CURVE, LOADER, MAX_RELAY_FEE, NATIVE_MINT, OWNER, RATE_ONE, ROUTE, RingWallet, SIGNATURE_FEE, TOKEN, TOTAL_SUPPLY, WSOL, boostEvents, boostIx,
+  buyIx, buyPairIx, claimCreatorPairIx, claimEvent, claimFeesPairIx, createAndBuyPairIx, createCost, createPairIx, createdEvent, curveAccounts, exitPairIxs, exitVault,
+  handInPairIx, handedInEvent, keySignature, keySignedTx, lessSlippage, loanAddress, openTokenAccountIx, pairAddress, pairedEvent, payoutChain, payoutPairIx, pda,
+  quoteBuy, quoteHandIn, quoteBoost, quoteLoan, quoteSell, readConfig, readCurve, readPair, relayCost, repaidEvent, sellPairIx, stakeAddress, swappedEvent,
   tokenAccount, tradeEvent, u64, u8, unstakeEvent, unstakePairIx,
 } from "./curve-ring.mjs";
 import { inPair, minRateOf, pairsOn, poolRoute, quotePool, readPool } from "../src/lib/curve/pairs.mjs";
 import { fund } from "./curve-fund.mjs";
-import { sleep, sol } from "./curve-bits.mjs";
+import { short, sleep, sol } from "./curve-bits.mjs";
 import { deployerSigner, directKit, heliusClient, heliusKey, refusal, siteRelayerSigner, transfer } from "./curve-e2e.mjs";
 
 const { KEY, hide } = heliusKey({ logs: true });
@@ -45,15 +38,12 @@ const LOAN_BUY = 40_000_000n;
 // what a swap may give under its quote, and a curve under its own (bps)
 const SLIP = 100n;
 // a tx w/ two sigs, what the relayer pays to send a key signed one
-const KEY_SEND = 10_000n;
-const BOOST_SECONDS = 300;
+const KEY_SEND = 2n * SIGNATURE_FEE;
 // the most alice's ring puts in the buy that bonds
 const BOND_MAX = 50_000_000n;
 
 const log = (...a) => console.log(...a.map(hide));
 const usd = (u) => (Number(u) / 1e6).toFixed(6);
-const short = (a) => `${a.slice(0, 4)}…${a.slice(-4)}`;
-const less = (v, bps) => (v * (10_000n - bps)) / 10_000n;
 const enc = getAddressEncoder();
 let failed = 0;
 const check = (what, ok) => {
@@ -66,35 +56,24 @@ const check = (what, ok) => {
 
 const client = await heliusClient(KEY);
 const rpc = client.solanaRpc;
-// compile and simulate from the kit; send goes through this suite's submit, whose error carries the tx's logs
-const { compile, simulate, simulated } = directKit(client);
+const kit = directKit(client);
+const { simulate, simulated } = kit;
 const deployer = await deployerSigner();
 const siteRelayer = await siteRelayerSigner();
 
-const send = async (instructions, signers) => submit(await signTransaction(signers.map((s) => s.keyPair), await compile(instructions, signers[0].address)));
-const sendBuilt = async (tx, signers) => submit(await signTransaction(signers.map((s) => s.keyPair), tx));
-
-async function submit(signed) {
-  const sig = getSignatureFromTransaction(signed);
-  await rpc.sendTransaction(getBase64EncodedWireTransaction(signed), { encoding: "base64", skipPreflight: true }).send();
-  for (let i = 0; i < 120; i++) {
-    const st = (await rpc.getSignatureStatuses([sig]).send()).value[0];
-    if (st?.confirmationStatus === "confirmed" || st?.confirmationStatus === "finalized") {
-      const t = await rpc.getTransaction(sig, { encoding: "json", maxSupportedTransactionVersion: 1, commitment: "confirmed" }).send();
-      const payer = BigInt(t?.meta?.postBalances?.[0] ?? 0) - BigInt(t?.meta?.preBalances?.[0] ?? 0);
-      if (st.err) {
-        const e = new Error(`${sig} failed: ${JSON.stringify(st.err, (_, v) => (typeof v === "bigint" ? String(v) : v))}\n${(t?.meta?.logMessages ?? []).slice(-12).join("\n")}`);
-        e.sig = sig;
-        e.payer = payer;
-        throw e;
-      }
-      await client.confirmTransaction(sig);
-      return { sig, slot: st.slot, cu: t?.meta?.computeUnitsConsumed, size: signed.messageBytes.length, logs: t?.meta?.logMessages ?? [], payer };
-    }
-    await sleep(500);
+// the kit's send, but a tx that lands and fails carries its last 12 log lines in the message (not on e.logs): boost()
+// looks there for NothingToBoost, wich means someone else boosted first
+const withLogs = (go) => async (...a) => {
+  try {
+    return await go(...a);
+  } catch (e) {
+    if (!e?.logs) throw e;
+    throw Object.assign(new Error(`${e.message}\n${e.logs.slice(-12).join("\n")}`), { sig: e.sig, payer: e.payer });
   }
-  throw new Error(`not confirmed: ${sig}`);
-}
+};
+const send = withLogs(kit.send);
+const sendBuilt = withLogs(kit.sendBuilt);
+const submit = withLogs(kit.submit);
 
 // a tx the key (seed) signs first and the relayer sends, compiled the way the server compiles it
 async function keySigned(ix, seed, key) {
@@ -249,7 +228,7 @@ async function buy(c, lamports, label = "buy") {
   const pay = await A.withdrawal({ asset: SOL_MINT, amount: lamports, to: c.solVault, payer: relayer.address, trade: { side: "buy-pair", mint: c.mint, relayFee, minRate: q.route.minRate } });
   const before = (await books(c)).s;
   const want = quoteBuy(before, q.out);
-  const r = sent(await send([buyPairIx(c, client.tree, pay, { relayer: relayer.address, route: q.route, minTokensOut: less(want.tokensOut, SLIP) })], [relayer]));
+  const r = sent(await send([buyPairIx(c, client.tree, pay, { relayer: relayer.address, route: q.route, minTokensOut: lessSlippage(want.tokensOut, SLIP) })], [relayer]));
   const ev = tradeEvent(r.logs);
   const sw = swappedEvent(r.logs);
   const back = sw.pair - ev.sol;
@@ -272,7 +251,7 @@ async function sell(c, amount, label = "sell") {
   const q = await routeFor(c, false, got);
   const trade = { side: "sell-pair", mint: c.mint, relayFee, minRate: q.route.minRate };
   const pay = await A.retryUnlisted(() => A.withdrawal({ asset: c.mint, amount, to: c.tokenVault, payer: relayer.address, mint: c.mint, trade }));
-  const r = sent(await send([sellPairIx(c, client.tree, pay, { relayer: relayer.address, route: q.route, minSolOut: less(q.out, SLIP) - relayFee })], [relayer]));
+  const r = sent(await send([sellPairIx(c, client.tree, pay, { relayer: relayer.address, route: q.route, minSolOut: lessSlippage(q.out, SLIP) - relayFee })], [relayer]));
   const ev = tradeEvent(r.logs);
   const sw = swappedEvent(r.logs);
   A.settle(pay.spends, pay.rest, outOf(pay, SOL_MINT, sw.sol - ev.relayFee));

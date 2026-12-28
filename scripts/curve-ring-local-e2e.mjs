@@ -27,7 +27,7 @@ import {
 } from "./curve-ring.mjs";
 import { fund } from "./curve-fund.mjs";
 import { olderWallet } from "./curve-older-notes.mjs";
-import { cut, emptied, noteKey, outOf, secs, sol, sum } from "./curve-bits.mjs";
+import { confirmedStatus, cut, emptied, noteKey, outOf, secs, sleep, sol, sum } from "./curve-bits.mjs";
 
 const CLOCK = address("SysvarC1ock11111111111111111111111111111111");
 const CU = 1_400_000;
@@ -62,34 +62,29 @@ async function sendBuilt(tx, signers) {
 async function submit(signed, { quiet = false } = {}) {
   const sig = getSignatureFromTransaction(signed);
   await rpc.sendTransaction(getBase64EncodedWireTransaction(signed), { encoding: "base64", skipPreflight: true }).send();
-  for (let i = 0; i < 60; i++) {
-    const st = (await rpc.getSignatureStatuses([sig]).send()).value[0];
-    if (st?.confirmationStatus === "confirmed" || st?.confirmationStatus === "finalized") {
-      const t = await rpc.getTransaction(sig, { encoding: "json", maxSupportedTransactionVersion: 1, commitment: "confirmed" }).send();
-      const keys = t?.transaction?.message?.accountKeys ?? [];
-      if (st.err) {
-        const e = new Error(`failed: ${JSON.stringify(st.err, (_, v) => (typeof v === "bigint" ? String(v) : v))}`);
-        e.sig = sig;
-        e.logs = t?.meta?.logMessages ?? [];
-        e.payer = BigInt(t?.meta?.postBalances?.[0] ?? 0) - BigInt(t?.meta?.preBalances?.[0] ?? 0);
-        if (!hushed && !quiet) log(e.logs.slice(-25).join("\n"));
-        throw e;
-      }
-      await client.confirmTransaction(sig);
-      const payer = BigInt(t?.meta?.postBalances?.[0] ?? 0) - BigInt(t?.meta?.preBalances?.[0] ?? 0);
-      return { sig, slot: st.slot, cu: t?.meta?.computeUnitsConsumed, size: signed.messageBytes.length, logs: t?.meta?.logMessages ?? [], keys, signers: Number(t?.transaction?.message?.header?.numRequiredSignatures ?? 0), payer };
-    }
-    await new Promise((r) => setTimeout(r, 500));
+  const st = await confirmedStatus(rpc, sig, 60);
+  const t = await rpc.getTransaction(sig, { encoding: "json", maxSupportedTransactionVersion: 1, commitment: "confirmed" }).send();
+  const keys = t?.transaction?.message?.accountKeys ?? [];
+  if (st.err) {
+    const e = new Error(`failed: ${JSON.stringify(st.err, (_, v) => (typeof v === "bigint" ? String(v) : v))}`);
+    e.sig = sig;
+    e.logs = t?.meta?.logMessages ?? [];
+    e.payer = BigInt(t?.meta?.postBalances?.[0] ?? 0) - BigInt(t?.meta?.preBalances?.[0] ?? 0);
+    if (!hushed && !quiet) log(e.logs.slice(-25).join("\n"));
+    throw e;
   }
-  throw new Error(`not confirmed: ${sig}`);
+  await client.confirmTransaction(sig);
+  const payer = BigInt(t?.meta?.postBalances?.[0] ?? 0) - BigInt(t?.meta?.preBalances?.[0] ?? 0);
+  return { sig, slot: st.slot, cu: t?.meta?.computeUnitsConsumed, size: signed.messageBytes.length, logs: t?.meta?.logMessages ?? [], keys, signers: Number(t?.transaction?.message?.header?.numRequiredSignatures ?? 0), payer };
 }
 
+// an airdrop, waited for at any status (quietly gives up after 40 polls)
 async function airdrop(to, amount) {
   const sig = await rpc.requestAirdrop(to, lamports(BigInt(amount) * SOL)).send();
   for (let i = 0; i < 40; i++) {
     const st = (await rpc.getSignatureStatuses([sig]).send()).value[0];
     if (st?.confirmationStatus) return;
-    await new Promise((r) => setTimeout(r, 300));
+    await sleep(300);
   }
 }
 
@@ -374,7 +369,7 @@ async function until(secs) {
   for (;;) {
     const clock = Buffer.from((await rpc.getAccountInfo(CLOCK, { encoding: "base64" }).send()).value.data[0], "base64");
     if (Number(clock.readBigInt64LE(32) - from) >= secs) return;
-    await new Promise((done) => setTimeout(done, 1_000));
+    await sleep(1_000);
   }
 }
 await until(8);

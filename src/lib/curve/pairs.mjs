@@ -1,13 +1,14 @@
 // The coins a pair coin's curve can run in (USDC only for now) and the pool its trades swap through, one per pair
 // mint and network. Raydium's CPMM only: reading a pool, its quote, and the route a trade hands the curve
 // (swap_base_input, the amount in goes in at byte 8). Then a ring's pair trades, built on a RingWallet: the member pays
-// and gets SOL, the curve runs in the pair coin
+// and gets SOL, the curve runs in the pair coin. They sit here since they quote the pool or book its swap; a pair
+// coin's loans, stakes and creator claims branch on c.pair inside RingWallet, the caller prices their fee (feeInPair)
 import { Buffer } from "buffer";
 import { AccountRole, address, getAddressDecoder, getProgramDerivedAddress } from "@solana/kit";
 import { SOL_MINT } from "@heliuslabs/spr";
 import {
-  NATIVE_MINT, OWNER, RATE_ONE, ROUTE, WSOL, afterBuy, afterSell, buyPairIx, exitPairIx, exitVault, handInPairIx, quoteBuy, quoteHandIn, quoteSell,
-  relayCost, sellPairIx, swappedEvent, tokenAccount, tradeEvent,
+  NATIVE_MINT, OWNER, RATE_ONE, ROUTE, WSOL, afterSell, afterSpend, buyPairIx, exitPairIx, exitVault, handInPairIx, lessSlippage, quoteBuy,
+  quoteHandIn, quoteSell, relayCost, sellPairIx, swappedEvent, tokenAccount, tradeEvent,
 } from "./ring.mjs";
 
 const dec = getAddressDecoder();
@@ -107,7 +108,8 @@ export function afterPool(p, mintIn, amountIn, out) {
 export const rateOf = (out, amountIn) => (amountIn > 0n ? (out * RATE_ONE) / amountIn : 0n);
 export const minRateOf = (out, amountIn, slippageBps) => (rateOf(out, amountIn) * (BPS - BigInt(slippageBps))) / BPS;
 
-// SOL per pair coin unit and back, at what pool p trades at now (no fee, no impact): for showing values only
+// SOL per pair coin unit and back: the spot price at pool p's reserves, no fee or impact. shows values, and sizes the
+// pair relay fees (feeInPair adds a 20th for drift) and plan pieces. floats, at most a unit off at these sizes
 export const solPerUnit = (p, pairMint) => {
   const i = sideOf(p, pairMint);
   return Number(p.reserves[1 - i]) / Number(p.reserves[i]);
@@ -158,10 +160,6 @@ export function viaPool(pair, route, accounts) {
 
 // ---- a ring's pair trades. w = the RingWallet, pool = readPool's for the coin's pair
 
-const less = (v, bps) => {
-  const m = (v * (BPS - BigInt(bps))) / BPS;
-  return m > 0n ? m : 1n;
-};
 // what pool gives for amounts swapped in one after another, each as if the others went first
 function swapsOf(pool, mintIn, amounts) {
   return amounts.map((a, i) => {
@@ -203,17 +201,10 @@ export async function pairBuyProofs(w, { c, amount, relayer, pool, slippageBps =
 // piece i of pairBuyProofs once proved, its min out of tokens what its quoted swap buys if every other piece bought
 // first, less slippageBps
 export function pairBuyPiece(w, c, proofs, i, pay, { reserves, relayer, slippageBps = 100n }) {
-  const after = (r, s) => {
-    try {
-      return afterBuy(r, quoteBuy(r, s));
-    } catch {
-      return r;
-    }
-  };
   const p = proofs[i];
-  const others = proofs.filter((o, j) => j !== i && o.out > 0n).map((o) => o.out).reduce(after, reserves);
+  const others = proofs.filter((o, j) => j !== i && o.out > 0n).map((o) => o.out).reduce(afterSpend, reserves);
   const piece = { pay, relayFee: p.relayFee, spend: p.spend, to: w.payKey("out", pay.spends), refund: w.payKey("refund", pay.spends) };
-  piece.minTokensOut = less(quoteBuy(others, p.out).tokensOut, slippageBps);
+  piece.minTokensOut = lessSlippage(quoteBuy(others, p.out).tokensOut, slippageBps);
   piece.ix = buyPairIx(c, w.client.tree, pay, { minTokensOut: piece.minTokensOut, relayer, route: p.route });
   return piece;
 }
@@ -265,7 +256,7 @@ export function pairSellPiece(w, c, proofs, i, pay, { relayer, slippageBps = 100
   const p = proofs[i];
   const worst = p.out - p.relayFee;
   if (worst <= 0n) throw new Error("Too small to cover the relay fee.");
-  const piece = { pay, tokens: p.amount, relayFee: p.relayFee, to: w.payKey("out", pay.spends), minSolOut: less(worst, slippageBps) };
+  const piece = { pay, tokens: p.amount, relayFee: p.relayFee, to: w.payKey("out", pay.spends), minSolOut: lessSlippage(worst, slippageBps) };
   piece.ix = sellPairIx(c, w.client.tree, pay, { minSolOut: piece.minSolOut, relayer, route: p.route });
   return piece;
 }
@@ -292,7 +283,8 @@ export async function pairHandInProofs(w, { c, plan, relayer, pool }) {
   }));
 }
 
-// like w.handInPiece. relayerPair: the relayer's acct of the pair coin
+// like w.handInPiece, but its minSolOut is in the pair coin, what the floor pays. relayerPair: the relayer's acct of
+// the pair coin
 export function pairHandInPiece(w, c, proofs, i, pay, { floor, relayer, relayerPair }) {
   const p = proofs[i];
   const least = quoteHandIn(floor.held, floor.supply, p.amount) - p.relayFee;
@@ -301,8 +293,6 @@ export function pairHandInPiece(w, c, proofs, i, pay, { floor, relayer, relayerP
   piece.ix = handInPairIx(c, w.client.tree, pay, { minOut: least, relayer, relayerPair });
   return piece;
 }
-
-export const pairHandedIn = (w, p, logs, pairMint) => w.handedIn(p, logs, pairMint);
 
 /**
  * amount of pair coin `mint` out of the ring to the wallet `to`, one exit per piece, its relay fee in that coin.

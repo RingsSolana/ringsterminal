@@ -1,4 +1,4 @@
-// Helpers shared by the API routes: errors as JSON, rate limits, capped reads, the client's ip.
+// Helpers shared by the routes and server modules: errors as JSON, rate limits, capped reads, the client's ip, waits.
 import { createHash } from "node:crypto";
 
 export class ApiError extends Error {
@@ -207,5 +207,22 @@ export const cookieOf = (req: Request, name: string) =>
     .find((c) => c.startsWith(`${name}=`))
     ?.slice(name.length + 1);
 
-export const id = (prefix: string) =>
-  `${prefix}-${Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(36).padStart(2, "0")).join("").slice(0, 8).toUpperCase()}`;
+export const sleep = (ms: number) => new Promise<undefined>((r) => setTimeout(r, ms));
+export const timeout = (ms: number) => ({ abortSignal: AbortSignal.timeout(ms) }); // rpc .send() option
+
+type SigStatus = { confirmationStatus?: string | null };
+export const settled = <S extends SigStatus>(st: S | null | undefined): st is S =>
+  st?.confirmationStatus === "confirmed" || st?.confirmationStatus === "finalized";
+
+// reads `status` till it's confirmed. `wait(asked)` runs before each read, sleeps however the caller wants and returns
+// false to give up (-> undefined)
+export async function untilConfirmed<S extends SigStatus>(
+  status: () => Promise<S | null | undefined>,
+  wait: (asked: number) => Promise<boolean>,
+) {
+  for (let asked = 0; await wait(asked); asked++) {
+    const st = await status();
+    if (settled(st)) return st;
+  }
+  return undefined;
+}

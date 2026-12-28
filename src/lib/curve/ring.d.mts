@@ -92,7 +92,8 @@ export type Note = {
 export type NoteSet = { list: Note[]; total: bigint };
 // one payment's share of the amount, and the notes it spends
 export type Part = { list: Note[]; amount: bigint };
-// a trade piece: what it spends, and the piece itself once its payment is proved
+// a trade piece: what it spends, and the piece itself once its payment is proved. exitPieces and pairExitPieces start
+// every proof as they return the list, so a failed one rejects before anything awaits it
 export type Ready<P> = { amount: bigint; ready: Promise<P> };
 /** What a payment signs (`hash`): for a trade its relay fee and the records its proceeds and refund get deposited with,
  * for a create the creator key, for a stake its key and the head of the payout `records` that come with it, for a
@@ -131,7 +132,8 @@ export type RingStake = {
 };
 // a coin whose creator rewards this ring claims, its claims by number
 export type RingCreator = { mint: Address; key: Address; id: string; claims: Map<number, Paid> };
-// `id` names its key. owed: what it lent (lamports, or the pair coin on pair coins), `ended` once it's paid back
+// `id` names its key. owed: what it lent (lamports, or the pair coin on pair coins), `ended` once it's paid back.
+// sig is '' and slot 0 when borrowed() booked it from the logs, till read() comes to its tx
 export type RingLoan = { key: Address; id: string; mint: Address; tokens: bigint; owed: bigint; sig: string; slot: number; time?: number; ended?: Paid };
 // a coin this ring made. kind = who its rewards go to: HOLDERS, CREATOR, FLOOR, LOANS, or null for none
 export type RingMade = { mint: Address; name: string; symbol: string; sig: string; slot: number; time?: number; kind: RewardsKind | null };
@@ -237,6 +239,8 @@ export type RpcCurveTx = {
     loadedAddresses?: { writable: readonly string[]; readonly: readonly string[] };
   } | null;
 };
+// one that landed, meta and all: what curveRan and historyRecord read
+export type LandedCurveTx = RpcCurveTx & { meta: NonNullable<RpcCurveTx["meta"]> };
 // what the history readers (scan, read, paymentIn, madeIn) take: kept records, served ones or txs from the rpc
 export type CurveTx = HistoryRecord | PageRecord | RpcCurveTx;
 // one of the ring's own trades as the served history has it, time = its block's. hand ins are sells w/ handIn set. a
@@ -266,6 +270,7 @@ export const LOADER: Address;
 export const POOL_TOKENS: bigint;
 export const TOTAL_SUPPLY: bigint;
 export const MAX_RELAY_FEE: bigint;
+export const SIGNATURE_FEE: bigint;
 export const OPENING_MAX_BPS: number;
 export const OPENING_MAX_SECONDS: number;
 export const FEE_BPS: number;
@@ -275,6 +280,8 @@ export const HOLDERS: 1;
 export const CREATOR: 2;
 export const FLOOR: 3;
 export const LOANS: 4;
+// rewards -> the Payee kind byte
+export const KINDS: { readonly [K in RewardsTo]: RewardsKind };
 export const HAND_IN_BPS: bigint;
 export const MIN_STAKE: bigint;
 export const PAYOUT_MIN: bigint;
@@ -326,10 +333,12 @@ export function ringFetch(base?: typeof fetch): typeof fetch;
 export function mainPoolNotes(client: Client, owner: Keypair, asset: Address, slot?: bigint | number): Promise<WalletUtxo[]>;
 export function mainPoolSol(client: Client, owner: Keypair, slot?: bigint | number): Promise<WalletUtxo[]>;
 export function setRelayerIx(a: { payer: Address; authority: Address; relayer: Address }): Promise<Ix>;
+export function setRelayersIx(a: { payer: Address; authority: Address; relayers: readonly Address[] }): Promise<Ix>;
 export function initRingIx(a: { payer: Address; authority: Address }): Promise<Ix>;
 export function closeCurveIx(a: { authority: Address; mint: Address; to: Address }): Promise<Ix>;
 // nb: the account readers use Buffer's readBigUInt64LE etc, a plain Uint8Array won't do
 export function readConfig(d: Buffer): Address;
+export function readRelayers(d: Buffer): Address[];
 export function relayCost(client: Client): Promise<bigint>;
 export function stakeRent(client: Client): Promise<bigint>;
 export function loanRent(client: Client): Promise<bigint>;
@@ -433,13 +442,16 @@ export function tradingAt(r: Reserves, now: number): Reserves;
 export function quoteBuy(r: Reserves, solIn: bigint): Quote;
 export function quoteSell(r: Reserves, tokensIn: bigint): SellQuote;
 export function afterBuy(r: Reserves, b: Quote): Reserves;
+// afterBuy of quoteBuy(r, spend), or r as it is where that throws
+export function afterSpend(r: Reserves, spend: bigint): Reserves;
 export function afterSell(r: Reserves, q: SellQuote): Reserves;
+export function lessSlippage(v: bigint, bps: bigint | number): bigint;
 // null when nothing is due: not bonded, boosted in full, or under a sixtieth of total due before the last one
 export function quoteBoost(r: Reserves, supply: bigint, elapsed: number, total?: bigint): Boost | null;
 export function afterBoost(r: Reserves, b: Boost): Reserves;
-export function poolCalls(tx: RpcCurveTx | null | undefined): { data: Bytes; accounts: Address[] }[];
-export function curveRan(tx: RpcCurveTx): boolean;
-export function historyRecord(tx: RpcCurveTx): HistoryRecord;
+export function poolCalls(tx: RpcCurveTx | null | undefined): { data: Buffer; accounts: Address[] }[];
+export function curveRan(tx: LandedCurveTx): boolean;
+export function historyRecord(tx: LandedCurveTx): HistoryRecord;
 export function pageRecord(r: HistoryRecord): PageRecord | undefined;
 export function readRingDeposit(
   d: Buffer,
@@ -500,7 +512,7 @@ export class RingWallet {
   sellProofs(o: { c: Curve; plan: Part[]; relayer: Address }): Promise<SellProof[]>;
   sellPiece(c: Curve, proofs: SellProof[], i: number, pay: Payment, o: Finish): SellPiece;
   buyInPieces(o: { c: Curve; curve: Reserves | Promise<Reserves>; amount: bigint; relayer: Address; slippageBps?: bigint }): Promise<BuyPiece[]>;
-  // bought, sold and handedIn book nothing and throw a TypeError on logs without their event
+  // bought, sold, handedIn and borrowed book nothing and throw a TypeError on logs without their event
   bought(p: BuyPiece, logs: readonly string[], mint: Address): TradeEvent;
   sellPlan<R = Reserves>(mint: Address, amount: bigint, curve: R | Promise<R>, worth?: (r: R, part: bigint) => bigint): Promise<Part[]>;
   sellInPieces(o: { c: Curve; curve: Reserves | Promise<Reserves>; amount: bigint; plan?: Part[]; relayer: Address; slippageBps?: bigint }): Promise<SellPiece[]>;

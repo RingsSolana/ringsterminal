@@ -2,10 +2,10 @@
 // board rows, crash handler, relay transport and clock, the wait for a relayed tx at "confirmed", the relayer's net
 // over its txs, the throw on a refused reply, key-signed relay and settling retry. the ones that go to devnet straight:
 // the Helius key, the SDK on Helius, their transport, the retry of a simulated refusal and the site's relayer key. the
-// ops tools: the devnet rpc and a deployer-signed tx, sent and polled. for all of them the deployer key and the system
-// transfer. the plain ones (sum, sleep, secs, sol, short, must, note and piece checks, outOf, a 1x1 png) are in
-// curve-bits.mjs. whatever differs per suite (check, fail, refused, mustRelay, the service suite's simulate, redirect's
-// cookie api) stays in that suite.
+// ops tools: the devnet rpc and a deployer-signed tx, sent and polled. for all of them a key file's signer, the
+// deployer key and the system transfer. the plain ones (sum, sleep, the poll for "confirmed", secs, sol, short, must,
+// note and piece checks, outOf, a 1x1 png) are in curve-bits.mjs. whatever differs per suite (check, fail, refused,
+// mustRelay, the service suite's simulate, redirect's cookie api) stays in that suite.
 // nb: it loads ./curve-devnet-id.mjs before ring.mjs (which reads CURVE_ID once), so it runs on the test copy that
 // .env.devnet.local names unless CURVE_ID is set. a script still imports curve-devnet-id.mjs before curve-ring.mjs.
 // that's also why ring-local and the faucet suite dont import this file: ring-local takes curve-bits.mjs, the faucet
@@ -31,7 +31,7 @@ import { createSprClient } from "@heliuslabs/spr";
 import { SignedTeePolicy } from "@heliuslabs/spr/client";
 import { setting } from "./curve-devnet-id.mjs";
 import { CURVE, SYSTEM, compileTx, keySignature, keySignedTx, readCurve, ringFetch, u64 } from "./curve-ring.mjs";
-import { sleep } from "./curve-bits.mjs";
+import { confirmedStatus, sleep } from "./curve-bits.mjs";
 
 const CU = 400_000;
 // a tx's ceiling, for what goes to devnet straight
@@ -39,7 +39,8 @@ const MAX_CU = 1_400_000;
 const DEVNET_GENESIS = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
 const HELIUS = "https://devnet.helius-rpc.com";
 const b64 = (b) => Buffer.from(b).toString("base64");
-const signerOf = async (file) => createKeyPairSignerFromBytes(Uint8Array.from(JSON.parse(readFileSync(file, "utf8"))));
+// a signer from a key file (a path or file URL)
+export const signerOf = async (file) => createKeyPairSignerFromBytes(Uint8Array.from(JSON.parse(readFileSync(file, "utf8"))));
 
 // the devnet deployer, the program's upgrade authority
 export const deployerSigner = () => signerOf(new URL("../../onchain/.keys/devnet-deployer.json", import.meta.url));
@@ -198,15 +199,9 @@ export function relayKit(rpc, api) {
   async function submit(signed) {
     const sig = getSignatureFromTransaction(signed);
     await rpc.sendTransaction(getBase64EncodedWireTransaction(signed), { encoding: "base64" }).send();
-    for (let i = 0; i < 120; i++) {
-      const st = (await rpc.getSignatureStatuses([sig]).send()).value[0];
-      if (st?.confirmationStatus === "confirmed" || st?.confirmationStatus === "finalized") {
-        if (st.err) throw new Error(`${sig} failed: ${JSON.stringify(st.err)}`);
-        return { sig, slot: st.slot };
-      }
-      await sleep(500);
-    }
-    throw new Error(`not confirmed: ${sig}`);
+    const st = await confirmedStatus(rpc, sig);
+    if (st.err) throw new Error(`${sig} failed: ${JSON.stringify(st.err)}`);
+    return { sig, slot: st.slot };
   }
   async function curveOf(c) {
     for (let tries = 0; ; tries++) {
@@ -226,21 +221,15 @@ export function relayKit(rpc, api) {
 // a relayed tx's reply once the tx is at "confirmed" (devnet can answer "processed" from a fork that loses), w/ the
 // slot, logs and tx of the block that stays. ~60 s
 export async function confirmedRelay(rpc, r) {
-  for (let i = 0; i < 150; i++) {
-    const st = (await rpc.getSignatureStatuses([r.sig]).send()).value[0];
-    if (st?.confirmationStatus === "confirmed" || st?.confirmationStatus === "finalized") {
-      if (st.err) throw Object.assign(new Error(`${r.sig} failed once confirmed`), { body: r });
-      let tx = null;
-      for (let j = 0; !tx && j < 30; j++) {
-        if (j) await sleep(300);
-        tx = await rpc.getTransaction(r.sig, { encoding: "json", maxSupportedTransactionVersion: 1, commitment: "confirmed" }).send();
-      }
-      if (!tx) throw new Error(`no confirmed transaction for ${r.sig}`);
-      return { ...r, slot: Number(st.slot), logs: tx.meta.logMessages, tx };
-    }
-    await sleep(400);
+  const st = await confirmedStatus(rpc, r.sig, 150, 400);
+  if (st.err) throw Object.assign(new Error(`${r.sig} failed once confirmed`), { body: r });
+  let tx = null;
+  for (let i = 0; !tx && i < 30; i++) {
+    if (i) await sleep(300);
+    tx = await rpc.getTransaction(r.sig, { encoding: "json", maxSupportedTransactionVersion: 1, commitment: "confirmed" }).send();
   }
-  throw new Error(`not confirmed: ${r.sig}`);
+  if (!tx) throw new Error(`no confirmed transaction for ${r.sig}`);
+  return { ...r, slot: Number(st.slot), logs: tx.meta.logMessages, tx };
 }
 
 // the fee payer's lamport change summed over the txs (the relayer's, for relayed ones)
@@ -276,34 +265,28 @@ export function directKit(client) {
   async function submit(signed) {
     const sig = getSignatureFromTransaction(signed);
     await rpc.sendTransaction(getBase64EncodedWireTransaction(signed), { encoding: "base64", skipPreflight: true }).send();
-    for (let i = 0; i < 120; i++) {
-      const st = (await rpc.getSignatureStatuses([sig]).send()).value[0];
-      if (st?.confirmationStatus === "confirmed" || st?.confirmationStatus === "finalized") {
-        const t = await rpc.getTransaction(sig, { encoding: "json", maxSupportedTransactionVersion: 1, commitment: "confirmed" }).send();
-        if (st.err) {
-          const e = new Error(`${sig} failed: ${JSON.stringify(st.err, (_, v) => (typeof v === "bigint" ? String(v) : v))}`);
-          e.sig = sig;
-          e.logs = t?.meta?.logMessages ?? [];
-          e.payer = BigInt(t?.meta?.postBalances?.[0] ?? 0) - BigInt(t?.meta?.preBalances?.[0] ?? 0);
-          throw e;
-        }
-        await client.confirmTransaction(sig);
-        const keys = t?.transaction?.message?.accountKeys ?? [];
-        return {
-          sig,
-          slot: st.slot,
-          cu: t?.meta?.computeUnitsConsumed,
-          size: signed.messageBytes.length,
-          logs: t?.meta?.logMessages ?? [],
-          keys,
-          signers: Number(t?.transaction?.message?.header?.numRequiredSignatures ?? 0),
-          // the fee payer's balance change, read from the transaction itself
-          payer: BigInt(t?.meta?.postBalances?.[0] ?? 0) - BigInt(t?.meta?.preBalances?.[0] ?? 0),
-        };
-      }
-      await sleep(500);
+    const st = await confirmedStatus(rpc, sig);
+    const t = await rpc.getTransaction(sig, { encoding: "json", maxSupportedTransactionVersion: 1, commitment: "confirmed" }).send();
+    if (st.err) {
+      const e = new Error(`${sig} failed: ${JSON.stringify(st.err, (_, v) => (typeof v === "bigint" ? String(v) : v))}`);
+      e.sig = sig;
+      e.logs = t?.meta?.logMessages ?? [];
+      e.payer = BigInt(t?.meta?.postBalances?.[0] ?? 0) - BigInt(t?.meta?.preBalances?.[0] ?? 0);
+      throw e;
     }
-    throw new Error(`not confirmed: ${sig}`);
+    await client.confirmTransaction(sig);
+    const keys = t?.transaction?.message?.accountKeys ?? [];
+    return {
+      sig,
+      slot: st.slot,
+      cu: t?.meta?.computeUnitsConsumed,
+      size: signed.messageBytes.length,
+      logs: t?.meta?.logMessages ?? [],
+      keys,
+      signers: Number(t?.transaction?.message?.header?.numRequiredSignatures ?? 0),
+      // the fee payer's balance change, read from the transaction itself
+      payer: BigInt(t?.meta?.postBalances?.[0] ?? 0) - BigInt(t?.meta?.preBalances?.[0] ?? 0),
+    };
   }
 
   // signed and simulated, never sent, so a refusal costs nothing

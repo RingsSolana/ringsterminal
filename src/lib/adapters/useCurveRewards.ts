@@ -9,8 +9,7 @@ import * as ring from "@/lib/curve/ring.mjs";
 import type { Reserves, RingLoan, StakeAccount } from "@/lib/curve/ring.mjs";
 import * as pairs from "@/lib/curve/pairs.mjs";
 import type { Pool } from "@/lib/curve/pairs.mjs";
-import { beforeSell, CLAIM_FLOOR, curveSdk, errorText, readFloor, readLoans, type MemberRing, type PiecesResult } from "@/lib/curve/member";
-import { KEY_SEND_FEE } from "@/lib/curve/relay";
+import { beforeSell, claimFloor, curveSdk, errorText, readFloor, readLoans, type MemberRing, type PiecesResult } from "@/lib/curve/member";
 import { usePoll } from "@/lib/hooks";
 import * as F from "@/lib/format";
 import { heldText, partOf, TOKEN } from "@/lib/curve/amounts";
@@ -19,7 +18,7 @@ import { feeText } from "@/lib/curve/opening";
 import { profileHref, redirectWords, type RedirectPaid } from "@/lib/curve/redirect";
 import { solscanAccount, solscanTx } from "@/lib/network";
 import type { Payout as CoinPayout, PayTerms } from "@/server/curveRedirect";
-import { cutAddress, everyText, sellsFor, SOL_UNIT, unitText, type Unit } from "./shared";
+import { cutAddress, everyText, runAction, sellsFor, SOL_UNIT, unitText, type ActionStatus, type Unit } from "./shared";
 
 // a redirected coin's payouts and pay terms, as /api/curve/coins/<mint> sends them (claimMin in lamports)
 export type { CoinPayout, PayTerms };
@@ -114,12 +113,11 @@ export type RewardsProps = {
   borrowNote?: string | null;
   loans?: LoanRow[];
   loansEmpty?: string | null;
-  status: { tone: "busy" | "done" | "failed"; text: string; href: string | null } | null;
+  status: ActionStatus;
 };
 const NO_FLOOR = { floorNote: null, handIn: null, handInLabel: "", canHandIn: false, handInNote: null };
 const NO_STAKE = { stakes: [], amount: "", maxText: null, stakeNote: null, canStake: false, stakeLabel: "" };
 
-type Status = RewardsProps["status"];
 // a floor or loans coin's pot, paid is what's lent out of it (0 on a floor coin)
 type Pot = { held: bigint; paid: bigint; supply: bigint };
 
@@ -132,7 +130,7 @@ function holdsNote(cost: { holds: bigint; fees: bigint }, count: number, what: "
 }
 
 // how stakes or loans opened in count pieces went: all, some (the rest still in the ring) or none
-function parkedStatus(res: PiecesResult, count: number, what: "stake" | "loan", symbol: string, done: (sig: string) => string): NonNullable<Status> {
+function parkedStatus(res: PiecesResult, count: number, what: "stake" | "loan", symbol: string, done: (sig: string) => string): NonNullable<ActionStatus> {
   const [l] = res.landed;
   const e = res.refused[0]?.error ?? res.unknown[0]?.error;
   if (l && e) return { tone: "failed", text: `Only ${res.landed.length} of ${count} ${what}s went through, the rest of your $${symbol} is still in your ring. ${errorText(e)}`, href: solscanTx(l.sig) };
@@ -142,13 +140,13 @@ function parkedStatus(res: PiecesResult, count: number, what: "stake" | "loan", 
 
 // claims a coin's creator rewards into the ring and words the result, in u (a pair coin's come in its pair coin). the
 // ring page's rewards use it too
-export async function claimCreator(member: MemberRing, mint: Address, symbol: string, u = SOL_UNIT): Promise<NonNullable<Status>> {
+export async function claimCreator(member: MemberRing, mint: Address, symbol: string, u = SOL_UNIT): Promise<NonNullable<ActionStatus>> {
   const r = await member.claim(mint, `Creator rewards of $${symbol}`);
-  return { tone: "done", text: r.sol === null ? "Claimed." : `${unitText(r.sol, u)} claimed into your ring.`, href: solscanTx(r.sig) };
+  return { tone: "done", text: r.amount === null ? "Claimed." : `${unitText(r.amount, u)} claimed into your ring.`, href: solscanTx(r.sig) };
 }
 
 // pays loan `key` back and words the result. the ring page's loans use it too
-export async function repayLoan(member: MemberRing, key: Address, symbol: string): Promise<NonNullable<Status>> {
+export async function repayLoan(member: MemberRing, key: Address, symbol: string): Promise<NonNullable<ActionStatus>> {
   const r = await member.repay(key, `Paid back a loan on $${symbol}`);
   const sol = r.sol ? `, with ${F.sol(r.sol)} of the loan's SOL` : "";
   return { tone: "done", text: r.tokens === null ? "Paid back." : `Paid back: ${heldText(r.tokens)} $${symbol} back in your ring${sol}.`, href: solscanTx(r.sig) };
@@ -170,13 +168,13 @@ export function useCurveRewards(o: {
   const [amount, setAmount] = useState("");
   // "stake", "handIn", "borrow", "claim" or the key of the stake being ended or the loan being paid back
   const [busy, setBusy] = useState<string | null>(null);
-  const [status, setStatus] = useState<Status>(null);
+  const [status, setStatus] = useState<ActionStatus>(null);
   const [ticks, tick] = useState(0);
   const [cost, setCost] = useState<{ holds: bigint; fees: bigint } | null>(null);
   const [pot, setPot] = useState<Pot | null>(null);
   // the pieces a hand in of `amount` goes out in, or why it can't
   const [plan, setPlan] = useState<{ tokens: bigint; count: number; relayFees: bigint; amount: bigint; error: string | null } | null>(null);
-  const [fee, setFee] = useState<bigint | null>(null);
+  const [relayFee, setRelayFee] = useState<bigint | null>(null);
   const isFloor = rewards?.kind === ring.FLOOR;
   const isLoans = rewards?.kind === ring.LOANS;
 
@@ -203,21 +201,14 @@ export function useCurveRewards(o: {
     const t = setInterval(() => tick((n) => n + 1), 10_000);
     return () => clearInterval(t);
   }, [keys]);
-  // every action below goes through this: busy + its status, the action's own end status (or the error's), then
-  // the refresh, landed or not
+  // every action below goes through this, the refresh comes after it landed or not
   const act = useCallback(
-    async (key: string, text: string, work: () => Promise<NonNullable<Status>>) => {
-      setBusy(key);
-      setStatus({ tone: "busy", text, href: null });
-      try {
-        setStatus(await work());
-      } catch (e) {
-        setStatus({ tone: "failed", text: errorText(e), href: null });
-      } finally {
-        setBusy(null);
+    (key: string, text: string, work: () => Promise<NonNullable<ActionStatus>>) => {
+      const done = () => {
         after();
         void readStakes().catch(() => {});
-      }
+      };
+      return runAction({ setBusy, setStatus, done }, key, text, work);
     },
     [after, readStakes],
   );
@@ -234,7 +225,7 @@ export function useCurveRewards(o: {
     };
   }, [mint, isFloor, isLoans, reserves]);
   useEffect(() => {
-    if (member && isFloor) void member.w.tradeFee().then(setFee, () => {});
+    if (member && isFloor) void member.w.tradeFee().then(setRelayFee, () => {});
   }, [member, isFloor]);
   const tokensIn = isFloor ? partOf(amount, held) : 0n;
   useEffect(() => {
@@ -259,7 +250,7 @@ export function useCurveRewards(o: {
         if (u.state === "sending") setStatus({ tone: "busy", text: u.step === "sol" ? `Sending ${which(u.n)} its SOL` : `Sending ${which(u.n)}`, href: null });
       });
       if (res.landed.length) setAmount("");
-      return parkedStatus(res, count, "stake", symbol, () => `Staked $${symbol}. Its first payout comes within ${ring.ROUND === "hour" ? "the hour" : ring.ROUND} after it earns ${pair ? unitText(pair.payoutMin, u) : "0.0001 SOL"}.`);
+      return parkedStatus(res, count, "stake", symbol, () => `Staked $${symbol}. Its first payout comes within ${ring.ROUND === "hour" ? "the hour" : ring.ROUND} after it earns ${pair ? unitText(pair.payoutMin, u) : F.sol(ring.PAYOUT_MIN)}.`);
     });
   }, [member, mint, amount, held, symbol, act, pair, u]);
 
@@ -333,13 +324,16 @@ export function useCurveRewards(o: {
       if (/^\d*\.?\d*$/.test(s)) setAmount(s);
     };
     const onMax = () => setAmount(String(Number(held) / TOKEN));
+    const maxText = open && held > 0n ? `${heldText(held)} ${tk} in your ring` : null;
+    // nothing staked, claimed or handed in: each kind below fills in its own part
+    const empty: RewardsProps = { tk, round: ring.ROUND, stats: [], ...NO_STAKE, claim: null, redirect: null, ...NO_FLOOR, status };
     if (rewards?.kind === ring.FLOOR) {
       const p = plan && plan.tokens === base ? plan : null;
       const gets = pot && p?.count ? ring.quoteHandIn(pot.held, pot.supply, p.amount) - p.relayFees : null;
       const sold = reserves && p?.count ? sellsFor(beforeSell(reserves, t), p.amount) : null;
       // compared in the curve's coin. a pair coin's sell is shown in the SOL it swaps into
       const sells = sold === null || !p ? null : sold - p.relayFees;
-      const sellsSol = !pair ? sells : sold === null || !p || !pair.pool || fee === null ? null : pairs.quotePool(pair.pool, pair.mint, sold) - fee * BigInt(p.count);
+      const sellsSol = !pair ? sells : sold === null || !p || !pair.pool || relayFee === null ? null : pairs.quotePool(pair.pool, pair.mint, sold) - relayFee * BigInt(p.count);
       const better = gets === null || sells === null ? null : sells > gets ? "sell" : gets > sells ? "handIn" : null;
       const perCoin = pot && pot.supply > 0n ? (Number(pot.held) / Number(pot.supply)) * (TOKEN / 10 ** u.decimals) : 0;
       const cap = pot && reserves ? ring.marketCap(reserves, pot.supply) : 0n;
@@ -347,17 +341,16 @@ export function useCurveRewards(o: {
       const typed = base > 0n;
       // blank when nothing's typed or there's nothing it could send
       const words = (x: bigint | null, w = u) => (!typed || p?.error ? "" : x === null ? "…" : x > 0n ? unitText(x, w) : "Nothing");
-      const each = fee === null ? null : !pair ? fee : pair.pool ? pairs.feeInPair(pair.pool, pair.mint, fee) : null;
+      const each = relayFee === null ? null : !pair ? relayFee : pair.pool ? pairs.feeInPair(pair.pool, pair.mint, relayFee) : null;
       return {
-        tk, round: ring.ROUND, stakes: [], amount, status, claim: null, redirect: null,
+        ...empty, amount,
         stats: [
           { label: "Floor", value: pot ? unitText(pot.held, u) : "…" },
           { label: "Floor per coin", value: pot ? `${F.price(perCoin)} ${u.symbol}` : "…" },
           { label: "Price", value: above ? `${F.compact(above)}× the floor` : "…" },
           { label: "Handed in", value: rewards.claims ? `${F.int(rewards.claims)} · ${unitText(rewards.paid, u)}` : "None yet" },
         ],
-        maxText: open && held > 0n ? `${heldText(held)} ${tk} in your ring` : null,
-        stakeNote: null, canStake: false, stakeLabel: "",
+        maxText,
         onAmount, onMax,
         floorNote: `${part} of every trade stays in the coin as its floor. Hand coins in any time for 98% of their share of it: they're burned, and the 2% they leave lifts the floor for everyone else. The creator can't change it.`,
         handIn: {
@@ -379,16 +372,15 @@ export function useCurveRewards(o: {
       const mineOpen = member && mint && open ? member.loansOf(mint).reverse() : [];
       const count = member && mint && typed && base === held ? member.w.holdings(mint, true).length : 1;
       return {
-        tk, round: ring.ROUND, stakes: [], amount, status, claim: null, redirect: null, ...NO_FLOOR,
+        ...empty, amount,
         stats: [
           { label: "Pot", value: unitText(rewards.held, u) },
           { label: "Lent out", value: unitText(rewards.paid, u) },
           { label: "Locked", value: pot ? `${F.compact(Number(rewards.staked) / TOKEN)} · ${((Number(rewards.staked) / Number(pot.supply)) * 100).toFixed(2)}%` : "…" },
           { label: "Loans open", value: F.int(rewards.stakes) },
         ],
-        maxText: open && held > 0n ? `${heldText(held)} ${tk} in your ring` : null,
+        maxText,
         noMaxText: open && mineOpen.length ? `All your ${tk} is locked in loans.` : undefined,
-        stakeNote: null, canStake: false, stakeLabel: "",
         onAmount, onMax,
         loansNote: `${part} of every trade fills the coin's loan pot. Lock coins to borrow 98% of their share of it: free, no deadline, never sold. Paying the same back unlocks them. The creator can't change it.`,
         borrow: { gets: !typed || base > held ? "" : lends === null ? "…" : lends > 0n ? unitText(lends, u) : "Nothing", note: typed && lends === 0n ? "The pot is too small to lend on this few coins yet." : null },
@@ -402,24 +394,18 @@ export function useCurveRewards(o: {
     }
     if (redirect && rewards?.kind !== ring.HOLDERS) {
       return {
-        tk, round: ring.ROUND, stats: [], ...NO_STAKE, claim: null,
+        ...empty,
         redirect: redirectPanel(redirect, rewards ? rewards.held : null, payouts ?? [], terms, part, u, !terms ? null : !pair ? BigInt(terms.min) : pair.pool ? pairs.inPair(pair.pool, pair.mint, BigInt(terms.min)) : null),
-        ...NO_FLOOR,
-        status,
       };
     }
     if (rewards?.kind !== ring.HOLDERS) {
       const claimable = rewards?.held ?? 0n;
-      // member.claim's: over twice its relay fee, a pair coin's in the pair coin
-      const least = !pair ? CLAIM_FLOOR : pair.pool ? 2n * pairs.feeInPair(pair.pool, pair.mint, KEY_SEND_FEE) : null;
+      const least = claimFloor(pair?.mint, pair?.pool);
       const can = idle && !!mine.creator && least !== null && claimable > least;
       return {
-        tk, round: ring.ROUND, stats: rewards ? [{ label: "Paid to the creator", value: unitText(rewards.paid, u) }] : [],
-        ...NO_STAKE,
+        ...empty,
+        stats: rewards ? [{ label: "Paid to the creator", value: unitText(rewards.paid, u) }] : [],
         claim: mine.creator ? { amount: unitText(claimable, u), can, label: busy === "claim" ? "Claiming" : "Claim", onClaim: can ? () => void claim() : undefined } : null,
-        redirect: null,
-        ...NO_FLOOR,
-        status,
       };
     }
     const r = ring.streamAt(rewards, t);
@@ -441,7 +427,7 @@ export function useCurveRewards(o: {
     const supply = Number(ring.TOTAL_SUPPLY);
     const count = member && mint && base > 0n && base === held ? member.stakesFor(mint) : 1;
     return {
-      tk, round: ring.ROUND, stakes, amount, status, claim: null, redirect: null, ...NO_FLOOR,
+      ...empty, stakes, amount,
       stats: [
         { label: "Staked", value: `${F.compact(Number(r.staked) / TOKEN)} · ${((Number(r.staked) / supply) * 100).toFixed(2)}%` },
         { label: "Stakers", value: F.int(rewards.stakes) },
@@ -449,7 +435,7 @@ export function useCurveRewards(o: {
         { label: ring.ROUND === "hour" ? "Next hour" : "Next round", value: unitText(r.pot, u) },
         { label: "Paid out", value: unitText(rewards.paid, u) },
       ],
-      maxText: open && held > 0n ? `${heldText(held)} ${tk} in your ring` : null,
+      maxText,
       noMaxText: open && mine.stakes.length ? `All your ${tk} is staked.` : undefined,
       stakeNote: cost ? holdsNote(cost, count, "stake") : null,
       canStake: idle && base >= ring.MIN_STAKE && base <= held,
@@ -458,5 +444,5 @@ export function useCurveRewards(o: {
       onMax,
       onStake: () => void stake(),
     };
-  }, [rewards, symbol, busy, open, amount, mine, accounts, status, held, member, mint, now, stake, unstake, borrow, repay, claim, handIn, ticks, cost, redirect, payouts, terms, pot, plan, fee, reserves, part, pair, u]);
+  }, [rewards, symbol, busy, open, amount, mine, accounts, status, held, member, mint, now, stake, unstake, borrow, repay, claim, handIn, ticks, cost, redirect, payouts, terms, pot, plan, relayFee, reserves, part, pair, u]);
 }
