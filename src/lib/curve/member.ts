@@ -13,13 +13,13 @@ import type {
   StakePiece, StakePlan,
 } from "@/lib/curve/ring.mjs";
 import { b64 } from "@/core/codec";
-import { privateTransfer, ringsClient, type SprClient } from "@/core/chain";
+import { privateTransfer, ringsClient, type Network, type SprClient } from "@/core/chain";
 import type { RingsSession, WalletSigner } from "@/core/session";
-import { kindOf } from "@/lib/curve/fees";
+import { kindByte } from "@/lib/curve/fees";
 import { keyHostOf } from "@/lib/hosts";
 import { forgetUnlock, recallUnlock, rememberUnlock } from "@/lib/unlockStore";
 import { NETWORK } from "@/lib/network";
-import { KEY_SEND_FEE, REFILL_AT, SIGNATURE_FEE, keySignedField, wireIx, type RelayExtras } from "./relay";
+import { KEY_SEND_FEE, REFILL_AT, SIGNATURE_FEE, keySignedField, wireIx, type RelayExtras, type RelayRecords } from "./relay";
 
 // the program's devnet build runs the curve on 1/100 of the SOL
 export const NEW_CURVE: Reserves = NETWORK === "devnet" ? ring.DEVNET_START : ring.START;
@@ -41,7 +41,7 @@ export function beforeSell(coin: Reserves, now = Math.floor(Date.now() / 1000)):
   return ring.tradingAt(coin, now - 2);
 }
 // proofFee: lamports per trade piece for the relayer, on top of the network cost
-export type CurveConfig = { curve: Address; relayer: Address; tree: Address; network: string; proofFee?: string };
+export type CurveConfig = { curve: Address; relayer: Address; tree: Address; network: Network; proofFee?: string };
 // logs null = landed but the relayer's node didn't have them stored yet. `at` is the commitment it was answered at
 // (the relay's json key): "processed" for trades, "confirmed" for the rest. until = last block height the blockhash
 // is good for
@@ -170,8 +170,8 @@ const planId = (mint: Address, side: "buy" | "sell", plan: readonly Part[]) => `
 // just the record: its proofs start in aheadNext's jobs, or in aheadPay at the click
 const newAhead = (proofs: (BuyProof | SellProof)[], expiry: number): Ahead => ({ proofs, pays: proofs.map(() => undefined), done: proofs.map(() => false), expiry });
 
-// mintSeed: a new coin's mint key, ms: how long to wait for the answer, extra: more fields for the body
-export const relay = (ix: Ix, { mintSeed, ms, extra }: { mintSeed?: Uint8Array; ms?: number; extra?: Record<string, unknown> } = {}) =>
+// mintSeed: a new coin's mint key, ms: how long to wait for the answer, extra: payout records that go with the ix
+export const relay = (ix: Ix, { mintSeed, ms, extra }: { mintSeed?: Uint8Array; ms?: number; extra?: RelayRecords } = {}) =>
   api<Landed>("/api/curve/relay", { ix: wireIx(ix), ...(mintSeed ? { mintSeed: b64(mintSeed) } : {}), ...extra }, ms);
 
 export const CLAIM_FLOOR = 2n * KEY_SEND_FEE; // claiming this much or less isn't worth the send
@@ -179,7 +179,7 @@ export const CLAIM_FLOOR = 2n * KEY_SEND_FEE; // claiming this much or less isn'
 // Sends an ix signed by a stake or creator key (`seed`). The tx is compiled here exactly like the server does it
 // (keySignedTx) and signed, the relayer adds its own signature there. Retried once if the relayer's node doesn't know
 // the blockhash yet.
-async function relaySigned(client: SprClient, cfg: CurveConfig, ix: Ix, seed: Uint8Array, extra: Record<string, unknown> = {}): Promise<Landed> {
+async function relaySigned(client: SprClient, cfg: CurveConfig, ix: Ix, seed: Uint8Array, extra?: RelayRecords): Promise<Landed> {
   for (let tries = 0; ; tries++) {
     const { value: lifetime } = await client.solanaRpc.getLatestBlockhash({ commitment: "confirmed" }).send();
     const signed = keySignedField(ix, cfg.relayer, lifetime, seed);
@@ -218,9 +218,10 @@ async function insist<T>(ask: (failed: number) => Promise<T>): Promise<T> {
   }
 }
 
-// The whole curve history, oldest first, same download for everyone: the full blocks (4 at a time, cached by the
-// browser), then the newest records. patient = keep going after waits and cut-offs. behind = the chain may have more.
-export async function curveHistory(patient = false): Promise<{ records: HistoryRecord[]; behind: boolean }> {
+// The whole curve history as the server serves it, oldest first, same download for everyone: the full blocks (4 at a
+// time, cached by the browser), then the newest records. patient = keep going after waits and cut-offs. behind = the
+// chain may have more.
+export async function servedHistory(patient = false): Promise<{ records: HistoryRecord[]; behind: boolean }> {
   const get: typeof insist = patient ? insist : (ask) => ask(0);
   for (let tries = 0; ; tries++) {
     const head = await get(() => historyPart<{ blocks: string[]; records: HistoryRecord[]; behind?: true }>("", 60_000));
@@ -246,7 +247,7 @@ export async function curveHistory(patient = false): Promise<{ records: HistoryR
 // history with nothing missing, so what isn't in it never landed. refused while the server may be missing some
 async function wholeHistory() {
   for (let tries = 0; ; tries++) {
-    const { records, behind } = await curveHistory();
+    const { records, behind } = await servedHistory();
     if (!behind) return records;
     if (tries > 2) throw new CurveError("The curve's history is behind the chain. Try again in a moment.", 503, {});
     await pause(HISTORY_LAG);
@@ -343,7 +344,7 @@ function sameTrade(a: readonly string[], b: readonly string[]) {
 
 // made: the notes it gave the ring, once booked. extra: sent to the relay along with the ix. seed: a key that signs it
 // too, a stake's or loan's
-type Piece = { ix: Ix; pay: ring.Payment; made?: Note[]; extra?: Record<string, unknown>; seed?: Uint8Array };
+type Piece = { ix: Ix; pay: ring.Payment; made?: Note[]; extra?: RelayRecords; seed?: Uint8Array };
 
 // tokens and SOL at the curve itself, ie before its 1%
 const atCurve = (ev: { buy: boolean; sol: bigint; fee: bigint; tokens: bigint }) => ({ tokens: ev.tokens.toString(), curveSol: (ev.buy ? ev.sol - ev.fee : ev.sol + ev.fee).toString() });
@@ -394,6 +395,12 @@ export type PiecesResult = {
   refused: { n: number; error: CurveError; amount: bigint; notes: Note[] }[];
   unknown: { n: number; error: CurveError; amount: bigint }[];
 };
+// adds from's pieces to into's lists, each one's n moved to at(n)
+function appendAt(into: PiecesResult, from: PiecesResult, at: (n: number) => number) {
+  into.landed.push(...from.landed.map((x) => ({ ...x, n: at(x.n) })));
+  into.refused.push(...from.refused.map((x) => ({ ...x, n: at(x.n) })));
+  into.unknown.push(...from.unknown.map((x) => ({ ...x, n: at(x.n) })));
+}
 // sol: what a trade cost the ring or brought in, relay fee counted. tokens/curveSol, when the trade's log was read:
 // what changed hands at the curve, without the 1%
 export type Activity = {
@@ -698,7 +705,7 @@ export class MemberRing {
 
   private async rebuild(patient: boolean) {
     // download outside the turns so a long one holds up nothing else
-    const history = patient ? (await curveHistory(true)).records : await wholeHistory();
+    const history = patient ? (await servedHistory(true)).records : await wholeHistory();
     return this.inTurn(async () => {
       const found = await this.w.scan(history);
       this.upTo = { count: history.length, last: history.at(-1)?.sig ?? "" };
@@ -1009,7 +1016,7 @@ export class MemberRing {
       if (shown()) break;
       if (Date.now() > end) return undefined;
     }
-    const tx = await curveHistory().then(({ records }) => find(records), () => undefined);
+    const tx = await servedHistory().then(({ records }) => find(records), () => undefined);
     return tx && { sig: tx.sig, slot: tx.slot, logs: null, at: "confirmed" };
   }
 
@@ -1238,12 +1245,9 @@ export class MemberRing {
       for (const n of places) onPiece?.({ n, state: "refused", error });
       return { ...res, refused: res.refused.map((f) => (lost.includes(f) ? { ...f, error } : f)) };
     }
-    const placed = <T extends { n: number }>(list: T[]) => list.map((x) => ({ ...x, n: place(x.n) }));
-    return {
-      landed: [...res.landed, ...placed(more.landed)],
-      refused: [...res.refused.filter((f) => !lost.includes(f)), ...placed(more.refused)],
-      unknown: [...res.unknown, ...placed(more.unknown)],
-    };
+    res.refused = res.refused.filter((f) => !lost.includes(f));
+    appendAt(res, more, place);
+    return res;
   }
 
   // The refused pieces whose notes this ring spent elsewhere. Another tab says so right away, another device's trade is
@@ -1469,8 +1473,7 @@ export class MemberRing {
           const again = await this.send<ExitPiece>([pieces[f.n]], booking, (u) => report({ ...u, n: f.n }));
           if (again.refused.length) continue;
           res.refused = res.refused.filter((x) => x !== f);
-          res.landed.push(...again.landed.map((l) => ({ ...l, n: f.n })));
-          res.unknown.push(...again.unknown.map((u) => ({ ...u, n: f.n })));
+          appendAt(res, again, () => f.n);
         }
       }
       return { ...res, kept: lamports - pieces.reduce((s, p) => s + p.amount, 0n) };
@@ -1511,8 +1514,8 @@ export class MemberRing {
         return { ...res, kept };
       }
       const more = await this.send<ExitPiece>(rest, booking, (u) => report({ ...u, n: u.n + 1 }));
-      const after = <T extends { n: number }>(list: T[]) => list.map((x) => ({ ...x, n: x.n + 1 }));
-      return { landed: [...res.landed, ...after(more.landed)], refused: [...res.refused, ...after(more.refused)], unknown: [...res.unknown, ...after(more.unknown)], kept };
+      appendAt(res, more, (n) => n + 1);
+      return { ...res, kept };
     });
   }
 
@@ -1573,7 +1576,7 @@ export class MemberRing {
         this.w.creators.set(mint, { mint, key: pay.terms.key, id: this.w.payKey("creator", pay.spends), claims: new Map() });
       }
       if (!this.w.made.has(mint)) {
-        this.w.made.set(mint, { mint, name: meta.name, symbol: meta.symbol, sig: l.sig, slot: l.slot, time: Math.floor(Date.now() / 1000), kind: kindOf(rewards) });
+        this.w.made.set(mint, { mint, name: meta.name, symbol: meta.symbol, sig: l.sig, slot: l.slot, time: Math.floor(Date.now() / 1000), kind: kindByte(rewards) });
       }
       let ev: ring.TradeEvent | undefined;
       let made: Note[];
@@ -1641,9 +1644,7 @@ export class MemberRing {
         report({ n, state: "refused", error });
         return { landed: [], refused: [{ n, error, amount, notes: [] }], unknown: [] };
       });
-      out.landed.push(...res.landed.map((x) => ({ ...x, n })));
-      out.refused.push(...res.refused.map((x) => ({ ...x, n })));
-      out.unknown.push(...res.unknown.map((x) => ({ ...x, n })));
+      appendAt(out, res, () => n);
       if (n + 1 >= count || !res.landed.length) return out;
       amount = this.w.balance(mint);
     }

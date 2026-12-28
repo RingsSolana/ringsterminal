@@ -6,8 +6,8 @@ import { redirectWords, type Redirect } from "@/lib/curve/redirect";
 // the kind byte the curve stores -> RewardsTo
 const TO: [ring.RewardsKind, ring.RewardsTo][] = [[ring.HOLDERS, "holders"], [ring.CREATOR, "creator"], [ring.FLOOR, "floor"], [ring.LOANS, "loans"]];
 export const rewardsTo = (kind: number | null | undefined): ring.RewardsTo | null => TO.find(([k]) => k === kind)?.[1] ?? null;
-// and back, for a coin that's being made
-export const kindOf = (to: ring.RewardsTo | null) => TO.find(([, t]) => t === to)?.[0] ?? null;
+// and back to the byte, for a coin that's being made
+export const kindByte = (to: ring.RewardsTo | null) => TO.find(([, t]) => t === to)?.[0] ?? null;
 
 // where a creator coin sends its part instead: the account, or plain words while none is picked yet
 type Instead = Redirect | string | null | undefined;

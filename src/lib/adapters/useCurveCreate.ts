@@ -18,7 +18,7 @@ import { useRing } from "@/lib/curve/useRing";
 import { lamportsOf } from "@/lib/curve/amounts";
 import * as F from "@/lib/format";
 import { NETWORK, solscanAccount, solscanTx } from "@/lib/network";
-import { everyText, NEW_CURVE_TEXT, logoOf, PAIRS, pairUnit, unitMoney, unitText, useStartCap } from "./shared";
+import { copyText, everyText, NEW_CURVE_TEXT, logoOf, PAIRS, pairUnit, unitMoney, unitText, useStartCap } from "./shared";
 import type { PayTerms } from "./useCurveRewards";
 
 // openFee is a percent ("" = none), openMinutes how long it falls. rewards "redirect" means someone else, which on
@@ -102,7 +102,7 @@ const PLACEHOLDER: Record<RedirectKind, string> = { wallet: "Wallet address", gi
 // the vow that keeps the rewards part, if one's on
 const vowOf = (d: Draft) => VOWS.choices.find((v) => d.vows?.includes(v.value)) ?? null;
 // rewards kind as the chain sees it, wich is the vow's whenever one is on
-const kindOf = (d: Draft): ring.RewardsTo | null => {
+const rewardsOf = (d: Draft): ring.RewardsTo | null => {
   const vow = vowOf(d)?.value;
   return vow === "floor" || vow === "loans" ? vow : d.rewards === "redirect" ? "creator" : d.rewards || null;
 };
@@ -111,13 +111,13 @@ const vowsOf = (d: Draft) => ({ ...VOWS, rewardsTaken: `${vowOf(d)?.name ?? "The
 // the extra fee in bps: 0 unless the fee mode takes one, whatever the field still holds
 const extraIn = (d: Draft) => {
   const bps = Math.round(Number(d.extraFee || 0) * 100);
-  return ring.takesExtra(kindOf(d)) && ring.EXTRA_FEES.includes(bps) ? bps : 0;
+  return ring.takesExtra(rewardsOf(d)) && ring.EXTRA_FEES.includes(bps) ? bps : 0;
 };
 // no fee mode means no opening fee, whatever the fields still hold (the page shows it as off)
-const openingIn = (d: Draft, base: number) => (kindOf(d) ? openingOf(d.openFee, d.openMinutes, base) : openingOf("", "", base));
+const openingIn = (d: Draft, base: number) => (rewardsOf(d) ? openingOf(d.openFee, d.openMinutes, base) : openingOf("", "", base));
 // who gets an opening fee above Rings' 0.8%. null w/o a fee mode, the program refuses that
 function extraOf(d: Draft, found: Found | null) {
-  const to = kindOf(d);
+  const to = rewardsOf(d);
   if (!to) return null;
   const vow = vowOf(d);
   if (vow) return vow.to;
@@ -128,14 +128,14 @@ function extraOf(d: Draft, found: Found | null) {
 const EXTRA_INTRO = `Add up to ${feeText(Math.max(...ring.EXTRA_FEES))} on top, for good. It goes where the ${PART} goes: Rings keeps only its ${FEES.plain}.`;
 // the extra fee's chips, null when the fee mode can't take one (stakers, none). to = who gets it
 function extraPickOf(d: Draft, to: string | null) {
-  const kind = kindOf(d);
-  if (!ring.takesExtra(kind)) return null;
+  const rewards = rewardsOf(d);
+  if (!ring.takesExtra(rewards)) return null;
   const bps = extraIn(d);
-  const total = ring.feeFor(kind, bps);
+  const total = ring.feeFor(rewards, bps);
   return {
     title: "Extra fee",
     intro: EXTRA_INTRO,
-    choices: [0, ...ring.EXTRA_FEES].map((b) => ({ value: b ? String(b / 100) : "", name: b ? `+${feeText(b)}` : "None", fee: `${feeText(ring.feeFor(kind, b))} a trade` })),
+    choices: [0, ...ring.EXTRA_FEES].map((b) => ({ value: b ? String(b / 100) : "", name: b ? `+${feeText(b)}` : "None", fee: `${feeText(ring.feeFor(rewards, b))} a trade` })),
     note: `Every trade pays ${feeText(total)}, on the curve and in its pool: ${FEES.plain} to Rings, ${feeText(total - ring.FEE_BPS)} to ${to ?? "its fee mode"}. It can't be changed once the coin is made.`,
     review: bps ? `+${feeText(bps)} extra: ${feeText(total)} a trade` : "",
     total: feeText(total),
@@ -144,9 +144,9 @@ function extraPickOf(d: Draft, to: string | null) {
 }
 // why the fee mode can't take an extra fee, "" when it can
 function extraOffOf(d: Draft) {
-  const kind = kindOf(d);
-  if (ring.takesExtra(kind)) return "";
-  if (kind === "holders") return `A stakers coin always pays ${FEES.rewards}. An extra fee is for coins whose ${PART} goes to their creator, someone else, the Rising floor or Loans.`;
+  const rewards = rewardsOf(d);
+  if (ring.takesExtra(rewards)) return "";
+  if (rewards === "holders") return `A stakers coin always pays ${FEES.rewards}. An extra fee is for coins whose ${PART} goes to their creator, someone else, the Rising floor or Loans.`;
   return `A coin with no fee mode pays ${FEES.plain} and can't have an extra fee. Pick Creator, Someone else, the Rising floor or Loans first.`;
 }
 // a pair coin's are in the pair coin, at the pool's price
@@ -324,7 +324,7 @@ export function useCurveCreate() {
       if (!symbol) return fail("Give it a ticker.");
       if (bytes(name) > LIMITS.nameMax || bytes(symbol) > LIMITS.tickerMax) return fail("The name or the ticker is too long.");
       const extraBps = extraIn(d);
-      const base = ring.feeFor(kindOf(d), extraBps);
+      const base = ring.feeFor(rewardsOf(d), extraBps);
       const { opening, feeBad, minutesBad } = openingIn(d, base);
       if (feeBad || minutesBad) return fail("Check the opening fee.");
       const first = lamportsOf(d.firstBuy);
@@ -349,7 +349,7 @@ export function useCurveCreate() {
         const made = await member.create(
           { name, symbol, description: d.description.trim(), website: d.website.trim(), x: d.x.trim(), telegram: d.telegram.trim(), image: image ? { type: image.type, data: image.data } : null },
           opening,
-          { onStep: (state) => setCreate((c) => ({ ...c, state, error: null })), firstBuy: first, rewards: kindOf(d), claimKeyFor, extraBps, pair: pair?.mint },
+          { onStep: (state) => setCreate((c) => ({ ...c, state, error: null })), firstBuy: first, rewards: rewardsOf(d), claimKeyFor, extraBps, pair: pair?.mint },
         );
         touch();
         const note = made.bought === null ? "Your first buy landed: its coins show in your ring once it catches up." : null;
@@ -370,7 +370,7 @@ export function useCurveCreate() {
     const need = (cost?.total ?? 0n) + first;
     const have = member?.sol() ?? 0n;
     const short = need - have;
-    const base = ring.feeFor(kindOf(draft), extraIn(draft));
+    const base = ring.feeFor(rewardsOf(draft), extraIn(draft));
     const fill = fillOf(base, pair, pool);
     const over = fill !== null && first >= fill;
     // a pair coin's curve is in its pair coin, in $
@@ -416,7 +416,7 @@ export function useCurveCreate() {
       redirectBad: redirect && !found,
       redirectBadText: redirect && !found ? "Find who the rewards go to first." : "",
       openingPick: openingPick(picked, base, extra),
-      feeProps: feeProps(base, kindOf(draft), opening?.feeBps, redirect ? (found ?? "the wallet or account you name") : null),
+      feeProps: feeProps(base, rewardsOf(draft), opening?.feeBps, redirect ? (found ?? "the wallet or account you name") : null),
       costs: cost
         ? [
             { label: "Network fee", value: F.sol(cost.network) },
@@ -453,7 +453,7 @@ export function useCurveCreate() {
         clearFailed();
         setLookup((l) => ({ ...l, text, state: text.trim() ? "looking" : "idle", found: null, error: null }));
       },
-      onCopy: (text: string) => void navigator.clipboard?.writeText(text).catch(() => {}),
+      onCopy: copyText,
     };
   }, [draft, image, imageError, costs, pools, member, create, pickImage, clearFailed, createCoin, version, offered, lookup, startCap]);
 }

@@ -17,19 +17,12 @@ function read() {
   }
   const key = required("HELIUS_API_KEY");
   const host = network === "mainnet" ? "https://mainnet.helius-rpc.com" : "https://devnet.helius-rpc.com";
-  const aliases = Object.fromEntries(
-    (process.env.DEVNET_PRICE_ALIASES ?? "")
-      .split(",")
-      .map((p) => p.trim().split("="))
-      .filter((p) => p.length === 2 && p[0] && p[1]),
-  ) as Record<string, string>;
   return {
     network,
     heliusKey: key,
     heliusHost: host,
     rpcUrl: `${host}/?api-key=${encodeURIComponent(key)}`,
     databaseUrl: required("DATABASE_URL"),
-    priceAliases: network === "devnet" ? aliases : {},
   };
 }
 

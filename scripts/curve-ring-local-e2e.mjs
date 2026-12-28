@@ -19,26 +19,22 @@ import {
   signTransaction,
 } from "@solana/kit";
 import { SHIELDED_POOL_PROGRAM_ID, SOL_MINT, ShieldedKeypair, buildDepositTransaction, createSprClient } from "@heliuslabs/spr";
-import { compileUnsignedTransaction } from "@heliuslabs/spr/internal";
 import { getCreateSplInterfaceInstructionAsync } from "@heliuslabs/spr/instructions";
 import {
-  BOOST_SECONDS, BOOST_SOL, CURVE, KEY_MESSAGE, OWNER, POOL_TOKENS, RING_CONFIG, RingWallet, TOTAL_SUPPLY,
-  afterBoost, boostEvents, boostIx, buyIx, closeCurveIx, createCost, createIx, createdEvent, curveAccounts, curveHistory, disc, exitIx, mainPoolSol, marketCap, quoteBoost, quoteBuy,
+  BOOST_SECONDS, BOOST_SOL, CURVE, KEY_MESSAGE, LOADER, OWNER, POOL_TOKENS, RING_CONFIG, RingWallet, TOTAL_SUPPLY,
+  afterBoost, boostEvents, boostIx, buyIx, closeCurveIx, compileTx, createCost, createIx, createdEvent, curveAccounts, curveHistory, disc, exitIx, initRingIx, mainPoolSol, marketCap, quoteBoost, quoteBuy,
   readCurve, relayCost, sellIx, setRelayerIx, tradeEvent, u64, u8,
 } from "./curve-ring.mjs";
 import { fund } from "./curve-fund.mjs";
 import { olderWallet } from "./curve-older-notes.mjs";
+import { cut, emptied, noteKey, outOf, secs, sol, sum } from "./curve-bits.mjs";
 
-const SYSTEM = address("11111111111111111111111111111111");
-const LOADER = address("BPFLoaderUpgradeab1e11111111111111111111111");
 const CLOCK = address("SysvarC1ock11111111111111111111111111111111");
-const PROTOCOL_CONFIG = address("EienwBSpsbAetT3RAAMzVA9rB5RHgCF7yTH7FFST6AK5");
 const CU = 1_400_000;
 const SOL = 1_000_000_000n;
 const enc = getAddressEncoder();
 
 const log = (...a) => console.log(...a);
-const sol = (l) => (Number(l) / 1e9).toFixed(9);
 // refused() hushes the failure logs of its own sends. a QUIET set in the shell hushes them too, untill the first
 // refusal is over
 let hushed = !!process.env.QUIET;
@@ -54,7 +50,7 @@ const raw = async (method, params) => {
 
 async function send(instructions, signers, opts) {
   const lifetime = (await rpc.getLatestBlockhash().send()).value;
-  const tx = compileUnsignedTransaction({ feePayer: signers[0].address, lifetime, instructions, setupInstructions: [], computeUnitLimit: CU });
+  const tx = compileTx({ feePayer: signers[0].address, lifetime, instructions, cu: CU });
   return submit(await signTransaction(signers.map((s) => s.keyPair), tx), opts);
 }
 
@@ -108,7 +104,6 @@ async function setUpgradeAuthority(program, authority) {
   d[12] = 1;
   Buffer.from(enc.encode(authority)).copy(d, 13);
   await raw("surfnet_setAccount", [programData, { lamports: pd.value.lamports, data: d.toString("hex"), owner: LOADER, executable: false }]);
-  return programData;
 }
 
 let burned = 0n; // by the boosts below
@@ -129,28 +124,12 @@ async function books(c) {
 const relayer = await generateKeyPairSigner();
 const authority = await generateKeyPairSigner();
 await airdrop(relayer.address, 300);
-const programData = await setUpgradeAuthority(CURVE, authority.address);
+await setUpgradeAuthority(CURVE, authority.address);
 log("relayer funded; upgrade authority set");
 
 let r;
 const existing = (await rpc.getAccountInfo(RING_CONFIG, { encoding: "base64" }).send()).value;
-if (!existing) r = await send(
-  [{
-    programAddress: CURVE,
-    accounts: [
-      { address: relayer.address, role: AccountRole.WRITABLE_SIGNER },
-      { address: authority.address, role: AccountRole.READONLY_SIGNER },
-      { address: CURVE, role: AccountRole.READONLY },
-      { address: programData, role: AccountRole.READONLY },
-      { address: PROTOCOL_CONFIG, role: AccountRole.READONLY },
-      { address: RING_CONFIG, role: AccountRole.WRITABLE },
-      { address: SHIELDED_POOL_PROGRAM_ID, role: AccountRole.READONLY },
-      { address: SYSTEM, role: AccountRole.READONLY },
-    ],
-    data: disc("init_ring"),
-  }],
-  [relayer, authority],
-);
+if (!existing) r = await send([await initRingIx({ payer: relayer.address, authority: authority.address })], [relayer, authority]);
 const ring = Buffer.from((await rpc.getAccountInfo(RING_CONFIG, { encoding: "base64" }).send()).value.data[0], "base64");
 log(existing ? "ring already there" : `ring created, cu ${r.cu}`, "| config", ring.length, "bytes, activated", ring.at(-2), "paused", ring.at(-3));
 r = await send([await setRelayerIx({ payer: relayer.address, authority: authority.address, relayer: relayer.address })], [relayer, authority]);
@@ -196,8 +175,6 @@ const buyPay = async (w, amount) =>
   w.withdrawal({ asset: SOL_MINT, amount, to: c.solVault, payer: relayer.address, trade: { side: "buy", mint: c.mint, relayFee: await relayCost(client) } });
 const sellPay = async (w, amount) =>
   w.withdrawal({ asset: c.mint, amount, to: c.tokenVault, payer: relayer.address, mint: c.mint, trade: { side: "sell", mint: c.mint, relayFee: await relayCost(client) } });
-// what a trade gave w besides its change: a note of its ring's key, named by the payment
-const outOf = (w, pay, what, asset, amount) => ({ key: pay.rest.key, id: w.payKey(what, pay.spends), asset, amount, blinding: w.blinding(w.payKey(what, pay.spends)) });
 
 // ---- anonymous buy: 1 SOL from alice's ring balance, only the relayer signs
 let before = await books(c);
@@ -207,7 +184,7 @@ let relayFee = pay.terms.relayFee;
 const quoted = quoteBuy(before.s, SOL - relayFee).tokensOut;
 r = await send([buyIx(c, client.tree, pay, { relayer: relayer.address })], [relayer]);
 let ev = tradeEvent(r.logs);
-A.settle(pay.spends, pay.rest, outOf(A, pay, "out", c.mint, ev.tokens));
+A.settle(pay.spends, pay.rest, outOf(A, pay, c.mint, ev.tokens));
 let after = await books(c);
 log("anonymous buy ok: cu", r.cu, "tx bytes", r.size, "signers", r.signers, "| tokens", ev.tokens, "| paid", sol(ev.sol), "| relay fee", ev.relayFee,
   "| relayer's balance change", r.payer, "| books ok", after.ok, "| quote matches:", ev.tokens === quoted);
@@ -219,7 +196,7 @@ const half = A.balance(c.mint) / 2n;
 pay = await sellPay(A, half);
 r = await send([sellIx(c, client.tree, pay, { relayer: relayer.address })], [relayer]);
 ev = tradeEvent(r.logs);
-A.settle(pay.spends, pay.rest, outOf(A, pay, "out", SOL_MINT, ev.sol - ev.relayFee));
+A.settle(pay.spends, pay.rest, outOf(A, pay, SOL_MINT, ev.sol - ev.relayFee));
 after = await books(c);
 log("anonymous sell ok: cu", r.cu, "signers", r.signers, "| tokens in", ev.tokens, "| SOL out", sol(ev.sol - ev.relayFee), "| relayer's balance change", r.payer,
   "| books ok", after.ok);
@@ -247,7 +224,7 @@ log("top-up from the main pool ok: cu", r.cu, "| ring note", sol(top.utxo.amount
 pay = await buyPay(B, B.balance(SOL_MINT));
 r = await send([buyIx(c, client.tree, pay, { relayer: relayer.address })], [relayer]);
 ev = tradeEvent(r.logs);
-B.settle(pay.spends, pay.rest, outOf(B, pay, "out", c.mint, ev.tokens));
+B.settle(pay.spends, pay.rest, outOf(B, pay, c.mint, ev.tokens));
 log("bob's buy out of it ok: cu", r.cu, "| tokens", ev.tokens, "| relayer's balance change", r.payer, "| books ok", (await books(c)).ok,
   "| names bob's Rings account:", Buffer.from(pay.data).includes(bobOwner), "| bob's wallet in it:", r.keys.includes(bob.address));
 
@@ -320,11 +297,6 @@ await refused("the old call for a wallet's own deposit", async () => {
 log("  ring SOL still", sol(A.balance(SOL_MINT)), "| ring tokens still", A.balance(c.mint));
 
 const sendAll = (pieces) => Promise.all(pieces.map((p) => send([p.ix], [relayer])));
-const secs = (t) => ((Date.now() - t) / 1000).toFixed(1);
-const sum = (xs) => xs.reduce((s, x) => s + x, 0n);
-// a sell of everything empties its notes; a smaller piece leaves change and gets cut to 3 significant figures (sellPlan)
-const emptied = (p) => p.pay.rest.amount === 0n;
-const cut = (p) => p.pay.rest.amount > 0n && String(p.tokens).replace(/0+$/, "").length <= 3;
 
 // ---- what a ring may hold from the site's first page: SOL and tokens in notes of older keys
 const O = olderWallet(A);
@@ -369,7 +341,7 @@ relayFee = pay.terms.relayFee;
 r = await send([buyIx(c, client.tree, pay, { relayer: relayer.address })], [relayer]);
 ev = tradeEvent(r.logs);
 const refund = 95n * SOL - relayFee - ev.sol;
-const given = [outOf(W, pay, "out", c.mint, ev.tokens), outOf(W, pay, "refund", SOL_MINT, refund)];
+const given = [outOf(W, pay, c.mint, ev.tokens), outOf(W, pay, SOL_MINT, refund, "refund")];
 W.settle(pay.spends, pay.rest, ...given);
 after = await books(c);
 log("bonding buy ok: cu", r.cu, "| bonded", after.s.bonded, "| tokens", ev.tokens, "= all left", ev.tokens === before.s.tokens_for_sale,
@@ -413,7 +385,7 @@ log("boost sent by a stranger ok: cu", boosts[0].cu, "|", boosts[0].at, "s after
 pay = await buyPay(W, refund);
 r = await send([buyIx(c, client.tree, pay, { relayer: relayer.address })], [relayer]);
 ev = tradeEvent(r.logs);
-W.settle(pay.spends, pay.rest, outOf(W, pay, "out", c.mint, ev.tokens));
+W.settle(pay.spends, pay.rest, outOf(W, pay, c.mint, ev.tokens));
 log("pool buy from the refund ok: cu", r.cu, "| tokens", ev.tokens, "| relayer's balance change", r.payer, "| books ok", (await books(c)).ok);
 await until(boosts.at(-1).at + 6);
 await boost();
@@ -474,7 +446,6 @@ t0 = Date.now();
 const history = await curveHistory(rpc);
 const R = await RingWallet.fromSignature(client, await aliceSignature());
 const found = await R.scan(history);
-const noteKey = (u) => [u.key, u.id, u.asset, u.amount, Buffer.from(u.blinding).toString("hex"), u.spent].join(":");
 // what the older wallet spent itself, A never held
 const theirs = O.utxos.filter((u) => u.spent && !A.known(u));
 const same = JSON.stringify([...A.utxos, ...theirs].map(noteKey).sort()) === JSON.stringify(R.utxos.map(noteKey).sort());

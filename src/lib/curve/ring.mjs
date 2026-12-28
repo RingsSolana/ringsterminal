@@ -2,7 +2,7 @@
 //   constants, pdas and byte helpers
 //   RingWallet: a member's ring, its notes and the payments that spend them, scan() and read()
 //   the proof queue (inTurn), mainPoolNotes, the admin ixs, relayCost / stakeRent / loanRent / createCost
-//   ix builders, createIx down to repayIx (readCurve, readStake and readLoan sit among them), keySignedTx
+//   ix builders, createIx down to repayIx (readCurve, readStake and readLoan sit among them), compileTx, keySignedTx
 //   event decoders, tradeEvent down to repaidEvent
 //   curve and rewards math after math.rs: the quotes, after*(), streamAt, earned
 //   history: poolCalls, historyRecord + pageRecord (what the server keeps and serves), readRingTransfer, curveHistory
@@ -28,6 +28,8 @@ import { compileUnsignedTransaction, solInterfaceAddress, splInterfaceWithBump }
 import { getProtocolConfigAddress, getSplAssetCounterAddress, getSplAssetRegistryAddress } from "@heliuslabs/spr/addresses";
 import { backfillAssetRegistry } from "@heliuslabs/spr/wallet";
 
+// read once, at load: a script sets CURVE_ID before it imports this (curve-devnet-id.mjs), the app builds in
+// NEXT_PUBLIC_RINGS_CURVE_ID
 export const CURVE = address(globalThis.process?.env?.CURVE_ID || process.env.NEXT_PUBLIC_RINGS_CURVE_ID || "BGKujTTHo42nrHgaU6hJ9X8Wuzy2rMNwaiQssfvqring");
 export const TOKEN = address("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA");
 export const ATA_PROGRAM = address("ATokenGPvbdGVxr1b2hvZbsiqW5xWH25efTNsLJA8knL");
@@ -73,8 +75,9 @@ export const STAKE_LEN = 173;
 export const LOAN_LEN = 97;
 // payout records a stake gets when made or refilled: two weeks of hourly payouts
 export const PAYOUT_RECORDS = 336;
-export const RING_DEPOSIT = 18;
-export const RING_TRANSACT = 19;
+// the pool's tags for a ring deposit and a ring transfer, the first byte of their data
+export const RING_DEPOSIT = InstructionTag.ringDeposit;
+export const RING_TRANSACT = InstructionTag.ringTransact;
 // bump it when historyRecord learns to read more of a tx: kept records with nothing in them get read again
 export const READER = 4;
 // the member's wallet signs this once and the sig is the root of their ring keys, hence the phishing warning
@@ -232,6 +235,8 @@ export class RingWallet {
     return this.refreshing;
   }
 
+  // OWNER's key gets cached in this.own, wich scripts/curve-older-notes.mjs swaps inside recipient(). that subclass
+  // overrides add, sealedTo and ours too
   key(i) {
     if (i === OWNER && this.own) return this.own;
     const kp = ShieldedKeypair.fromKeypair(SigningKey.fromEd25519Bytes(new Uint8Array(sha("rings-curve/key/", this.master, keyId(i)))));
@@ -300,7 +305,7 @@ export class RingWallet {
       };
     } finally {
       tx.destroy();
-      kp.destroy();
+      this.drop(i, kp);
     }
   }
 
@@ -347,7 +352,7 @@ export class RingWallet {
   payers(asset, amount) {
     const sets = this.holdings(asset);
     const own = isOwn(sets[0]) ? sets[0] : undefined;
-    const ready = own && setOf(own.list.filter((u) => u.indexed || settled(u)));
+    const ready = own && setOf(own.list.filter((u) => u.indexed || oldEnough(u)));
     const older = sets.filter((h) => !isOwn(h) && h.total >= amount).at(-1);
     const one = ready && leavesSome(ready.total, amount) ? ready : own?.total >= amount ? own : older;
     return one ? [one] : sets;
@@ -368,8 +373,10 @@ export class RingWallet {
    * Proves a ring transfer that withdraws `amount` of `asset` to `to` (a wallet for SOL, a token acct for tokens) and
    * leaves the rest as one note. It spends all of `spends`, one payers() set, since a proof carries one owner's sig.
    * trade = { side, mint, relayFee }: also signs that trade's terms, returned as .terms. expiry is unix s, prover
-   * another sdk client to prove with. If the notes got put right while it waited on them (a trade landed differently
-   * than first heard) it tries once more with them as they are now. retried is only for that second go.
+   * another sdk client to prove with. It gets one more go at most, marked by retried: with the notes as they are now
+   * if they got put right while it waited on them (a trade landed differently than first heard), or with the same
+   * notes once the indexer has them. Notes that aren't current or indexed throw an error with settling: true, a proof
+   * the indexer still can't back after that throws the prover's own error.
    */
   async withdrawal({ asset, amount, to, payer, mint, spends, trade, expiry, prover }, retried = false) {
     const settling = () => Object.assign(new Error("Your last trade is still settling: try again in a moment."), { settling: true });
@@ -379,9 +386,9 @@ export class RingWallet {
     const list = this.current(spends);
     if (!list || sumOf(list) < amount) throw settling();
     if ((await Promise.all(list.map((u) => this.indexed(u)))).includes(false)) {
-      const now = list.map((s) => this.utxos.find((u) => !u.spent && u.asset === asset && u.id === s.id));
-      if (retried || now.includes(undefined) || now.every((u, i) => u === list[i])) throw settling();
-      return again(now);
+      const fresh = list.map((s) => this.utxos.find((u) => !u.spent && u.asset === asset && u.id === s.id));
+      if (retried || fresh.includes(undefined) || fresh.every((u, i) => u === list[i])) throw settling();
+      return again(fresh);
     }
     const { key } = list[0];
     const kp = this.key(key);
@@ -421,7 +428,7 @@ export class RingWallet {
     if (side === "create") return { relayFee, key, hash: sha("rings-curve/create", enc.encode(mint), enc.encode(key)) };
     if (side === "create-pair") return { relayFee, key, hash: sha("rings-curve/create-pair", enc.encode(mint), enc.encode(trade.pairMint), enc.encode(key)) };
     if (side === "stake") {
-      const records = await this.payoutRecords(key, 0, PAYOUT_RECORDS);
+      const records = await this.payoutRecords(key, 0, trade.records ?? PAYOUT_RECORDS);
       const head = payoutChain(records)[0];
       return { relayFee, key, head, records, hash: sha("rings-curve/stake", enc.encode(mint), u64(relayFee), enc.encode(key), head) };
     }
@@ -486,7 +493,7 @@ export class RingWallet {
         txViewingPublicKey: txKey.publicKey(),
         salt,
         payload: encodeConfidentialSlots(prepared.outputs, this.registry, txKey, salt).map((slot) => slot && { ...slot, viewTag }),
-        instructionDiscriminator: InstructionTag.ringTransact,
+        instructionDiscriminator: RING_TRANSACT,
       });
     } finally {
       txKey.destroy();
@@ -536,7 +543,7 @@ export class RingWallet {
   // a block over a minute old isn't asked about at all: asking would only tell the proxy which note is about to be
   // spent (withdrawal checks again if the prover disagrees)
   async indexed(u, ms = 60_000) {
-    if (u.indexed || settled(u)) return true;
+    if (u.indexed || oldEnough(u)) return true;
     const hash = this.utxoHash(u);
     const id = hex(hash);
     let check = this.checks.get(id);
@@ -651,19 +658,11 @@ export class RingWallet {
   }
 
   // a buy of amount lamports, one buy per piece, each its own payment w/ its own relay fee, refund key and min out.
-  // the mins only need the plan and the reserves, so a piece's ready resolves as soon as its own proof is done.
+  // the mins only need the plan and the reserves, so each piece gets built as soon as its own proof is done.
   // curve (the reserves) can be a promise. bought() books a piece once it lands
-  async buyPieces({ c, curve, amount, relayer, slippageBps = 100n }) {
+  async buyInPieces({ c, curve, amount, relayer, slippageBps = 100n }) {
     const proofs = await this.buyProofs({ c, amount, relayer });
-    return proofs.map((p, i) => ({
-      amount: p.amount,
-      ready: (async () => this.buyPiece(c, proofs, i, await p.prove(), { reserves: await curve, relayer, slippageBps }))(),
-    }));
-  }
-
-  // buyPieces, but waits for all the proofs
-  async buyInPieces(o) {
-    return Promise.all((await this.buyPieces(o)).map((p) => p.ready));
+    return Promise.all(proofs.map(async (p, i) => this.buyPiece(c, proofs, i, await p.prove(), { reserves: await curve, relayer, slippageBps })));
   }
 
   // books a landed buy piece from its logs: the tokens, plus the SOL it didn't need on the buy that bonds
@@ -726,7 +725,12 @@ export class RingWallet {
   // like buyProofs, for a sellPlan
   async sellProofs({ c, plan, relayer }) {
     const relayFee = await this.tradeFee();
-    return plan.map((p) => ({ ...p, tokens: p.amount, relayFee, prove: (expiry, prover) => this.sellPayment(c, p, relayFee, relayer, expiry, prover) }));
+    return plan.map((p) => ({
+      ...p,
+      tokens: p.amount,
+      relayFee,
+      prove: (expiry, prover) => this.tokenPayment({ side: "sell", c, p, relayFee, relayer, expiry, prover }),
+    }));
   }
 
   // like buyPiece: the min assumes every other piece sells first
@@ -740,22 +744,11 @@ export class RingWallet {
     return piece;
   }
 
-  // a sell of amount tokens of c, in sellPlan's pieces unless plan is given, built like buyPieces. sold() books one
-  async sellPieces({ c, curve, amount, plan, relayer, slippageBps = 100n }) {
+  // a sell of amount tokens of c, in sellPlan's pieces unless plan is given, built like buyInPieces. sold() books one
+  async sellInPieces({ c, curve, amount, plan, relayer, slippageBps = 100n }) {
     plan ??= await this.sellPlan(c.mint, amount, curve);
     const proofs = await this.sellProofs({ c, plan, relayer });
-    return proofs.map((p, i) => ({
-      amount: p.amount,
-      ready: (async () => this.sellPiece(c, proofs, i, await p.prove(), { reserves: await curve, relayer, slippageBps }))(),
-    }));
-  }
-
-  async sellInPieces(o) {
-    return Promise.all((await this.sellPieces(o)).map((p) => p.ready));
-  }
-
-  sellPayment(c, p, relayFee, relayer, expiry, prover) {
-    return this.tokenPayment({ side: "sell", c, p, relayFee, relayer, expiry, prover });
+    return Promise.all(proofs.map(async (p, i) => this.sellPiece(c, proofs, i, await p.prove(), { reserves: await curve, relayer, slippageBps })));
   }
 
   // sellPlan priced by what the floor ({ held, supply }) pays
@@ -765,7 +758,12 @@ export class RingWallet {
 
   async handInProofs({ c, plan, relayer }) {
     const relayFee = await this.tradeFee();
-    return plan.map((p) => ({ ...p, tokens: p.amount, relayFee, prove: (expiry, prover) => this.handInPayment(c, p, relayFee, relayer, expiry, prover) }));
+    return plan.map((p) => ({
+      ...p,
+      tokens: p.amount,
+      relayFee,
+      prove: (expiry, prover) => this.tokenPayment({ side: "hand-in", c, p, relayFee, relayer, expiry, prover }),
+    }));
   }
 
   // the floor per token never drops, so what it's quoted now is a safe min
@@ -779,24 +777,13 @@ export class RingWallet {
   }
 
   // hands in amount tokens of c at floor, in handInPlan's pieces (or plan's). handedIn() books one
-  async handInPieces({ c, floor, amount, plan, relayer }) {
+  async handInInPieces({ c, floor, amount, plan, relayer }) {
     plan ??= await this.handInPlan(c.mint, amount, floor);
     const proofs = await this.handInProofs({ c, plan, relayer });
-    return proofs.map((p, i) => ({
-      amount: p.amount,
-      ready: (async () => this.handInPiece(c, proofs, i, await p.prove(), { floor: await floor, relayer }))(),
-    }));
+    return Promise.all(proofs.map(async (p, i) => this.handInPiece(c, proofs, i, await p.prove(), { floor: await floor, relayer })));
   }
 
-  async handInInPieces(o) {
-    return Promise.all((await this.handInPieces(o)).map((p) => p.ready));
-  }
-
-  handInPayment(c, p, relayFee, relayer, expiry, prover) {
-    return this.tokenPayment({ side: "hand-in", c, p, relayFee, relayer, expiry, prover });
-  }
-
-  // sellPayment and handInPayment, which only differ in the side they sign: p's notes pay p.amount of c's tokens into
+  // a sell or hand-in payment, the two only differ in the side they sign: p's notes pay p.amount of c's tokens into
   // the curve's token acct
   tokenPayment({ side, c, p, relayFee, relayer, expiry, prover }) {
     const trade = { side, mint: c.mint, relayFee };
@@ -914,11 +901,11 @@ export class RingWallet {
     return this.settle(pay.spends, pay.rest, back(`repay-tokens:${loan.key}`, loan.mint, ev.tokens), back(`repay-sol:${loan.key}`, SOL_MINT, ev.back));
   }
 
-  // the payment for a stakePlan: its tokens into the curve's token acct, signing the stake key, the head of its payout
-  // records and relayFee, which the stake pays the relayer out of the SOL at its address. the stake key signs the tx
-  // too, seed is its
-  async stakePiece({ c, plan, relayer }) {
-    const trade = { side: "stake", mint: c.mint, relayFee: plan.relayFee };
+  // the payment for a stakePlan: its tokens into the curve's token acct, signing the stake key, the head of its
+  // payout records (PAYOUT_RECORDS of them unless records says) and relayFee, which the stake pays the relayer out of
+  // the SOL at its address. the stake key signs the tx too, seed is its
+  async stakePiece({ c, plan, relayer, records = PAYOUT_RECORDS }) {
+    const trade = { side: "stake", mint: c.mint, relayFee: plan.relayFee, records };
     const pay = await this.retryUnlisted(() => this.withdrawal({ asset: c.mint, amount: plan.tokens, to: c.tokenVault, payer: relayer, mint: c.mint, spends: plan.list, trade }));
     const seed = this.signKey(this.payKey("stake", pay.spends)).seed;
     return { pay, tokens: plan.tokens, relayFee: plan.relayFee, key: pay.terms.key, ix: await stakeIx(c, relayer, pay), seed };
@@ -1373,6 +1360,24 @@ export async function setRelayerIx({ payer, authority, relayer }) {
   };
 }
 
+// makes the ring config, once per program. authority = the upgrade authority, it becomes the ring's
+export async function initRingIx({ payer, authority }) {
+  return {
+    programAddress: CURVE,
+    accounts: [
+      { address: payer, role: AccountRole.WRITABLE_SIGNER },
+      { address: authority, role: AccountRole.READONLY_SIGNER },
+      { address: CURVE, role: AccountRole.READONLY },
+      { address: await pda([enc.encode(CURVE)], LOADER), role: AccountRole.READONLY },
+      { address: await getProtocolConfigAddress(), role: AccountRole.READONLY },
+      { address: RING_CONFIG, role: AccountRole.WRITABLE },
+      { address: SHIELDED_POOL_PROGRAM_ID, role: AccountRole.READONLY },
+      { address: SYSTEM, role: AccountRole.READONLY },
+    ],
+    data: disc("init_ring"),
+  };
+}
+
 // devnet build only: ends mint's coin for good, burns the curve's tokens and pays its accounts out to `to`.
 // authority = the upgrade authority
 export async function closeCurveIx({ authority, mint, to }) {
@@ -1472,8 +1477,8 @@ function filled(inputs, { expiry, terms, blinding }) {
 const treeFees = new Map();
 const FEE_MS = 480_000;
 // a note this many seconds past its block counts as indexed without asking
-const SETTLED_S = 60;
-const settled = (u) => !!u.time && Date.now() / 1000 - u.time > SETTLED_S;
+const INDEXED_AFTER_S = 60;
+const oldEnough = (u) => !!u.time && Date.now() / 1000 - u.time > INDEXED_AFTER_S;
 const setOf = (list) => ({ list, total: sumOf(list) });
 const isOwn = (set) => set?.list[0].key === OWNER;
 // paying part out of total leaves at least 1% of it
@@ -2144,13 +2149,17 @@ export const KEY_CU = 400_000;
 export const LOAN_CU = 600_000;
 const PAYING = ["stake", "borrow", "borrow_pair", "repay", "repay_pair"].map(disc);
 
+// an unsigned tx of instructions as the pool sdk compiles them, cu = its compute unit limit
+export const compileTx = ({ feePayer, lifetime, instructions, cu }) =>
+  compileUnsignedTransaction({ feePayer, lifetime, instructions, setupInstructions: [], computeUnitLimit: cu });
+
 // the tx relayer sends ix in. lifetime = { blockhash, lastValidBlockHeight }. it compiles byte for byte the same in the
 // browser and on the server, which is what lets the key ix names as a signer sign the message first (keySignature)
 export function keySignedTx(ix, relayer, lifetime) {
   const { blockhash, lastValidBlockHeight } = lifetime;
   const pays = PAYING.some((d) => d.equals(ix.data.subarray(0, 8)));
-  return compileUnsignedTransaction({
-    feePayer: relayer, lifetime: { blockhash, lastValidBlockHeight: BigInt(lastValidBlockHeight) }, instructions: [ix], setupInstructions: [], computeUnitLimit: pays ? LOAN_CU : KEY_CU,
+  return compileTx({
+    feePayer: relayer, lifetime: { blockhash, lastValidBlockHeight: BigInt(lastValidBlockHeight) }, instructions: [ix], cu: pays ? LOAN_CU : KEY_CU,
   });
 }
 

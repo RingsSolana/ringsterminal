@@ -162,7 +162,7 @@ export function useRingProps() {
       const installed = r.options.find((o) => o.installed);
       openWhenConnected();
       if (installed) void r.connect(installed.name);
-      else if (NETWORK === "devnet") void r.useTestWallet();
+      else if (NETWORK === "devnet") void r.pickTestWallet();
     },
   } as const;
 }

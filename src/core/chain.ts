@@ -43,7 +43,7 @@ import { getCreateSplInterfaceInstructionAsync } from "@heliuslabs/spr/instructi
 import { DepositAsset, decodeSplAssetCounter, decodeSplAssetRegistry, depositInstruction, transactInstruction } from "@heliuslabs/spr/interface";
 import { AssetRegistry, ConfidentialTransfer, ProofInputUtxo, type Utxo } from "@heliuslabs/spr/transaction";
 import { SHIELDED_POOL_PROGRAM_ID } from "@heliuslabs/spr";
-import { base58 } from "./codec";
+import { base58, fromB64 } from "./codec";
 import { matchPool } from "./signedProofs";
 
 export type Network = "devnet" | "mainnet";
@@ -147,19 +147,19 @@ export async function sendWire(client: SprClient, base64Wire: string): Promise<{
 async function mintInfo(client: SprClient, mint: Address) {
   const { value } = await client.solanaRpc.getAccountInfo(mint, { encoding: "base64" }).send();
   if (!value) throw new Error("mint not found");
-  const data = Uint8Array.from(atob(value.data[0]), (c) => c.charCodeAt(0));
+  const data = fromB64(value.data[0]);
   return { tokenProgram: value.owner, decimals: data[44]!, supply: new DataView(data.buffer).getBigUint64(36, true) };
 }
 
 // a mint's registration never changes once made, so hits are cached per rpc client (one network each). misses get
 // asked again every time
 const registeredBy = new WeakMap<object, Map<string, ReturnType<typeof decodeSplAssetRegistry>>>();
-const unkeyed = new Map<string, ReturnType<typeof decodeSplAssetRegistry>>();
 function registeredFor(client: Pick<SprClient, "solanaRpc">) {
-  const rpc: unknown = client.solanaRpc;
-  if (typeof rpc !== "object" || rpc === null) return unkeyed;
-  let found = registeredBy.get(rpc);
-  if (!found) registeredBy.set(rpc, (found = new Map()));
+  let found = registeredBy.get(client.solanaRpc);
+  if (!found) {
+    found = new Map();
+    registeredBy.set(client.solanaRpc, found);
+  }
   return found;
 }
 
@@ -215,7 +215,7 @@ async function knowsEveryCoin(client: SprClient, wallet: Wallet): Promise<boolea
   const minContextSlot = read.reduce((a, b) => (a > b ? a : b), 0n);
   const { value } = await client.solanaRpc.getAccountInfo(await getSplAssetCounterAddress(), { encoding: "base64", commitment: client.commitment, minContextSlot }).send();
   if (value?.owner !== SHIELDED_POOL_PROGRAM_ID) return false;
-  return BigInt(wallet.registry.entries().length) >= decodeSplAssetCounter(Uint8Array.from(atob(value.data[0]), (c) => c.charCodeAt(0))).nextId - 1n;
+  return BigInt(wallet.registry.entries().length) >= decodeSplAssetCounter(fromB64(value.data[0])).nextId - 1n;
 }
 
 async function syncKept(client: SprClient, seed: Uint8Array, mints: Address[]) {
@@ -247,10 +247,7 @@ async function syncKept(client: SprClient, seed: Uint8Array, mints: Address[]) {
       console.error(`sync ${addressOf(seed)}: skipped notes in unknown coins, ids ${unknownAssetIds.slice(0, 8).join(", ") || "none"}${whole ? "" : "; the coin listing was incomplete"}`);
       // this copy is read past them already. with a coin missing from the listing it's dropped, the next call syncs
       // from scratch
-      if (!whole) {
-        entry.wallet = null;
-        return wallet;
-      }
+      if (!whole) entry.wallet = null;
     }
     return wallet;
   });
@@ -376,6 +373,6 @@ export async function publicTokens(client: SprClient, who: Address, mint: Addres
   const { tokenProgram } = await mintInfo(client, mint);
   const { value } = await client.solanaRpc.getAccountInfo(await getAssociatedTokenAddress(who, mint, tokenProgram), { encoding: "base64" }).send();
   if (!value) return 0n;
-  const data = Uint8Array.from(atob(value.data[0]), (c) => c.charCodeAt(0));
+  const data = fromB64(value.data[0]);
   return new DataView(data.buffer).getBigUint64(64, true);
 }

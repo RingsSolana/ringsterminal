@@ -10,22 +10,22 @@ import * as pairs from "@/lib/curve/pairs.mjs";
 import type { Pool } from "@/lib/curve/pairs.mjs";
 import type { OpeningNow } from "@/components/terminal/Opening";
 import type { PnlData } from "@/components/terminal/PnlCard";
+import type { CoinPage as Served, Trade } from "@/server/curve";
 import { beforeBuy, beforeSell, curveConfig, curveSdk, readCoin, readPairPool, type MemberRing, type PieceUpdate, type PiecesResult, type RingTrade } from "@/lib/curve/member";
 import { SOL_MINT } from "@/core/chain";
 import { clockText, feeText, spanText } from "@/lib/curve/opening";
 import { feeProps, feeSplit, openingTo, rewardsTo } from "@/lib/curve/fees";
 import { useRing } from "@/lib/curve/useRing";
 import * as F from "@/lib/format";
-import { baseOf, heldText, lamportsOf, partOf } from "@/lib/curve/amounts";
+import { baseOf, heldText, lamportsOf, partOf, TOKEN } from "@/lib/curve/amounts";
 import { useInUse, usePoll } from "@/lib/hooks";
 import { useRingInstantButtons } from "@/components/terminal/InstantTrade";
 import { solscanTx } from "@/lib/network";
-import { inUnit, quoteOf, sellsFor, solOf, solShort, unitMoney, unitOf, unitText, useRate, useSkew, type ApiCoin, type Unit } from "./shared";
+import { copyText, inUnit, quoteOf, sellsFor, solOf, solShort, unitMoney, unitOf, unitText, useRate, useSkew, type ApiCoin, type Unit } from "./shared";
 import { useCurveRewards, type CoinPayout, type PayTerms } from "./useCurveRewards";
 
-// boost: the pool buying its own coin, those tokens get burned. swapSol: a pair coin trade's SOL
-type Trade = { sig: string; time: number; buy: boolean; boost?: true; sol: string; tokens: string; marketCap: string; swapSol?: string };
-type Meta = { description: string; website: string | null; x: string | null; telegram: string | null } | null;
+// what /api/curve/coins/<mint> answers; redirect, payouts and pays only when the rewards go to someone else
+type CoinPage = Served & { coin: ApiCoin; payouts?: CoinPayout[]; pays?: PayTerms };
 type Side = "buy" | "sell";
 type Tx = {
   state: "idle" | "proving" | "sending" | "done" | "partial" | "failed";
@@ -34,8 +34,6 @@ type Tx = {
   pieces: { n: number; state: PieceUpdate["state"]; text: string; href: string | null }[];
 };
 
-const DECIMALS = 6;
-const TOKEN = 10 ** DECIMALS;
 const IDLE: Tx = { state: "idle", summary: "", error: null, pieces: [] };
 
 const tokensText = (base: bigint | string) => F.compact(Number(base) / TOKEN);
@@ -136,7 +134,7 @@ function marksOf(own: RingTrade[], feed: Trade[], bars: Candle[], sec: number) {
 
 export function useCurveCoin(mintText: string) {
   const { ring: member, state: ringState, version, touch } = useRing();
-  const [data, setData] = useState<{ coin: ApiCoin & { meta: Meta }; trades: Trade[]; payouts?: CoinPayout[]; pays?: PayTerms } | null>(null);
+  const [data, setData] = useState<CoinPage | null>(null);
   const [rate, takeRate] = useRate();
   const [skew, takeSkew] = useSkew();
   const [status, setStatus] = useState<"loading" | "live" | "notFound" | "error" | "stale">("loading");
@@ -197,7 +195,7 @@ export function useCurveCoin(mintText: string) {
       const r = await fetch(`/api/curve/coins/${mint}?tf=${sec}&since=${held.at(-1)?.time ?? 0}`, { credentials: "omit" });
       if (r.status === 404) return setStatus("notFound");
       if (!r.ok) throw new Error(String(r.status));
-      const got = await r.json();
+      const got = (await r.json()) as CoinPage;
       setData(got);
       if (!got.candles) setServed(null);
       else if (sec === asking.current.sec || asking.current.served?.mint !== mint) setServed({ mint, sec, bars: joined(held, got.candles) });
@@ -354,7 +352,7 @@ export function useCurveCoin(mintText: string) {
         ? await member.pieces(asset, base, reserves)
         : { count: 1, relayFees: (await ring.relayCost(await curveSdk())) + BigInt((await curveConfig()).proofFee ?? "0"), amount: base };
       const slip = pctBps(slippage);
-      const before = solOf(ring.marketCap(curve));
+      const capBefore = solOf(ring.marketCap(curve));
       // the min shown is the min sent: by the ring's chain clock, or the server's when there's no ring
       const sentAt = member ? member.chainNow() : Math.floor(Date.now() / 1000 + skew);
       // a pair coin's SOL swaps into its pair coin and buys with that, a sell's pair coin swaps back
@@ -364,7 +362,7 @@ export function useCurveCoin(mintText: string) {
         if (spend <= 0n) throw new Error("Too small to cover the relay fee.");
         const into = swap(true, spend);
         const q = ring.quoteBuy(curve, into);
-        const after = solOf(ring.marketCap(ring.afterBuy(curve, q)));
+        const capAfter = solOf(ring.marketCap(ring.afterBuy(curve, q)));
         const least = ring.quoteBuy(beforeBuy(reserves, sentAt), into).tokensOut;
         return {
           out: `${tokensText(q.tokensOut)} tokens`,
@@ -372,15 +370,15 @@ export function useCurveCoin(mintText: string) {
           fee: unitText(q.fee, unit),
           relayFee: F.sol(pieces.relayFees),
           pieces: Math.max(1, pieces.count),
-          impact: `${((after / before - 1) * 100).toFixed(2)}%`,
-          impactWarn: after / before - 1 > 0.05,
+          impact: `${((capAfter / capBefore - 1) * 100).toFixed(2)}%`,
+          impactWarn: capAfter / capBefore - 1 > 0.05,
         };
       }
       // quoted on what really goes out: sellPlan cuts a sale of less than everything to 3 significant figures
       const q = ring.quoteSell(curve, pieces.amount);
       const out = swap(false, q.solOut) - pieces.relayFees;
       if (out <= 0n) throw new Error("Too small to cover the relay fee.");
-      const after = solOf(ring.marketCap(ring.afterSell(curve, q)));
+      const capAfter = solOf(ring.marketCap(ring.afterSell(curve, q)));
       const least = swap(false, ring.quoteSell(beforeSell(reserves, sentAt), pieces.amount).solOut) - pieces.relayFees;
       return {
         out: F.sol(out),
@@ -388,8 +386,8 @@ export function useCurveCoin(mintText: string) {
         fee: unitText(q.fee, unit),
         relayFee: F.sol(pieces.relayFees),
         pieces: Math.max(1, pieces.count),
-        impact: `${((after / before - 1) * 100).toFixed(2)}%`,
-        impactWarn: before / after - 1 > 0.05,
+        impact: `${((capAfter / capBefore - 1) * 100).toFixed(2)}%`,
+        impactWarn: capBefore / capAfter - 1 > 0.05,
       };
     })().then(
       (value) => live && setQuote({ state: "ready", value, error: null }),
@@ -485,7 +483,7 @@ export function useCurveCoin(mintText: string) {
   );
 
   // the curve's figures in $, in SOL while there's no rate (a pair coin's always are in $)
-  const tv = useCallback((v: number) => (unit.usd ? v * unit.usd : v), [unit]);
+  const toShown = useCallback((v: number) => (unit.usd ? v * unit.usd : v), [unit]);
 
   const page = useMemo(() => {
     const c = data?.coin;
@@ -568,7 +566,7 @@ export function useCurveCoin(mintText: string) {
       vol: c ? unitMoney(c.volume24h, unit) : "",
       tradesCount: c?.trades ?? 0,
       capUnit: unit.usd ? "USD" : "SOL",
-      candles: unit.usd ? bars.map((k) => ({ ...k, open: tv(k.open), high: tv(k.high), low: tv(k.low), close: tv(k.close), volume: tv(k.volume) })) : bars,
+      candles: unit.usd ? bars.map((k) => ({ ...k, open: toShown(k.open), high: toShown(k.high), low: toShown(k.low), close: toShown(k.close), volume: toShown(k.volume) })) : bars,
       timeframe,
       chartState: status === "loading" ? "loading" : trades.length ? "ready" : "empty",
       trades: trades.map((t) => ({
@@ -585,8 +583,8 @@ export function useCurveCoin(mintText: string) {
       ringState: ringState === "opening" ? "opening" : ringState !== "open" ? "locked" : balance.sol === 0n && balance.tokens === 0n ? "empty" : "ready",
       // tokens includes the staked ones, free is what a sell can take
       balance: {
-        sol: F.sol(balance.sol, 4), tokens: `${F.amount(tokens, 2)}`, free: heldText(balance.tokens),
-        staked: balance.staked > 0n ? F.amount(Number(balance.staked) / TOKEN, 2) : null, tokensValue: F.sol(tokensValue, 4),
+        sol: F.sol(balance.sol, 4), tokens: heldText(balance.tokens + parked), free: heldText(balance.tokens),
+        staked: balance.staked > 0n ? heldText(balance.staked) : null, tokensValue: F.sol(tokensValue, 4),
       },
       presets: sidePresets(small),
       amount,
@@ -615,7 +613,7 @@ export function useCurveCoin(mintText: string) {
       onTimeframe: (tf: string) => setTimeframe(tf),
       onTab: (t: "trades" | "about") => setTab(t),
       onRetry: () => void load(),
-      onCopy: (text: string) => void navigator.clipboard?.writeText(text).catch(() => {}),
+      onCopy: copyText,
       instant: {
         mint: mintText,
         tk: c ? `$${c.symbol}` : "",
@@ -632,10 +630,10 @@ export function useCurveCoin(mintText: string) {
         onTrade: member && mint && ringState === "open" ? instant : undefined,
         offText: ringState === "opening" ? "Your ring is opening" : "Open your ring to trade",
       },
-      // for TerminalChart: market caps in the curve's coin shown through tv, the trader's own trades as B / S marks, avg entry and
-      // exit as dashed lines and a rocket on each boost buy
+      // for TerminalChart: market caps in the curve's coin shown through toShown, the trader's own trades as B / S marks, avg
+      // entry and exit as dashed lines and a rocket on each boost buy
       chart: {
-        tv,
+        tv: toShown,
         unit: unit.usd ? "mc-usd" : "mc-sol",
         prefix: unit.usd ? "$" : "",
         lines: [
@@ -648,7 +646,7 @@ export function useCurveCoin(mintText: string) {
         boosts: bars.flatMap((k) => Array<number>(k.boosts).fill(k.time * 1000)),
       },
     };
-  }, [data, rate, unit, tv, status, reserves, curve, pool, pairMint, small, balance, own, side, amount, slippage, timeframe, sec, served, tab, quote, tx, ringState, mintText, mint, member, trade, instant, load, relayFee]);
+  }, [data, rate, unit, toShown, status, reserves, curve, pool, pairMint, small, balance, own, side, amount, slippage, timeframe, sec, served, tab, quote, tx, ringState, mintText, mint, member, trade, instant, load, relayFee]);
 
   const redirect = data?.coin.redirect ?? null;
   const paidIn = data?.coin.pair;
@@ -669,22 +667,23 @@ export function useCurveCoin(mintText: string) {
   const to = rewardsTo(reserves?.rewards?.kind);
   const split = base ? feeSplit(base, to, redirect) : "";
   const opening: OpeningNow | null = opens && curve && base && falling ? { feeBps: curve.fee_bps, baseBps: base, left: opensUntil - clock, seconds: opens.seconds } : null;
-  const now = opening && { fee: feeText(opening.feeBps), left: clockText(opening.left) };
+  const openingText = opening && { fee: feeText(opening.feeBps), left: clockText(opening.left) };
   const share = `${baseText} of each trade: ${split}.`;
   const usual = base ? `The fee: ${share}` : undefined;
   const extra = `the extra to ${openingTo(to, redirect)}`;
   const pooled = page.phase === "pool";
-  const until = page.target === "—" ? "" : ` until ${page.target}`;
+  // caps, and so page.target, are known once the curve and the coin are both in
+  const until = reserves && data?.coin ? ` until ${page.target}` : "";
   return {
     ...page,
     rewards,
-    ...(now
-      ? { opening, feeNow: now.fee, feeTitle: `The opening fee of a new coin, on buys and sells, ${extra}: ${baseText} in ${now.left}, or once it reaches its pool. Then ${share}` }
+    ...(openingText
+      ? { opening, feeNow: openingText.fee, feeTitle: `The opening fee of a new coin, on buys and sells, ${extra}: ${baseText} in ${openingText.left}, or once it reaches its pool. Then ${share}` }
       : { opening: null, feeNow: baseText || undefined, feeTitle: usual }),
     feeAbout: base ? `${baseText} a trade: ${split}${opens ? ` · up to ${feeText(opens.feeBps)} in the first ${spanText(opens.seconds)} on the curve, ${extra}` : ""}` : undefined,
     feeCard: base ? { ...feeProps(base, to, base, redirect), place: pooled ? "In its pool" : "On its curve", earns: unit.symbol } : null,
     whereAbout: `Only on Rings: ${pooled ? `in its own pool${page.pool?.since ? `, since ${page.pool.since}` : ""}` : `on its curve${until}, then in its own pool`}`,
     relayAbout: proofFee === null ? undefined : `the network cost${proofFee ? ` and ${F.sol(proofFee)}` : " alone"}, to the Rings relayer; at most 0.001 SOL`,
-    instant: { ...page.instant, tradeFee: now ? `${now.fee} fee, ${baseText} in ${now.left}` : undefined, feeBps: curve?.fee_bps },
+    instant: { ...page.instant, tradeFee: openingText ? `${openingText.fee} fee, ${baseText} in ${openingText.left}` : undefined, feeBps: curve?.fee_bps },
   };
 }

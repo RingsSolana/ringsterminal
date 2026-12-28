@@ -39,7 +39,7 @@ const sol = (l) => (Number(l) / 1e9).toFixed(9);
 const short = (a) => `${String(a).slice(0, 4)}…${String(a).slice(-4)}`;
 const secs = (t) => ((Date.now() - t) / 1000).toFixed(1);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const fail = (msg, body) => {
+const bail = (msg, body) => {
   throw Object.assign(new Error(msg), { body });
 };
 
@@ -77,10 +77,10 @@ async function leftIs(want, what) {
     l = await left(net());
     if (l.status === 200 && BigInt(l.left) === want) return l;
   }
-  fail(`${what}: ${l?.left} left, the chain says ${want}`, l);
+  bail(`${what}: ${l?.left} left, the chain says ${want}`, l);
 }
 function expect(r, status, error) {
-  if (r.status !== status || (error && r.error !== error)) fail(`expected ${status} ${error ?? ""}, got ${r.status} ${r.error ?? ""}`, r);
+  if (r.status !== status || (error && r.error !== error)) bail(`expected ${status} ${error ?? ""}, got ${r.status} ${r.error ?? ""}`, r);
   return r;
 }
 
@@ -88,12 +88,12 @@ async function confirmed(sig) {
   for (let i = 0; i < 120; i++) {
     const st = (await rpc.getSignatureStatuses([sig]).send()).value[0];
     if (st?.confirmationStatus === "confirmed" || st?.confirmationStatus === "finalized") {
-      if (st.err) fail(`failed on chain: ${JSON.stringify(st.err)}`);
+      if (st.err) bail(`failed on chain: ${JSON.stringify(st.err)}`);
       return;
     }
     await sleep(500);
   }
-  fail(`not confirmed: ${sig}`);
+  bail(`not confirmed: ${sig}`);
 }
 
 // sends all a test wallet holds, less its fee, back to the faucet (system Transfer: u32 2, then u64 lamports)
@@ -140,11 +140,11 @@ for (const ev of ["uncaughtException", "unhandledRejection"]) {
 }
 
 const genesis = await rpc.getGenesisHash().send();
-if (genesis !== DEVNET_GENESIS) fail(`not devnet: ${genesis}`);
+if (genesis !== DEVNET_GENESIS) bail(`not devnet: ${genesis}`);
 const before = await balance(FAUCET);
 const RENT = BigInt(await rpc.getMinimumBalanceForRentExemption(0n).send());
 const l0 = await leftIs(before - RENT - FEE, "before");
-if (l0.nextAt !== null || BigInt(l0.amount) !== AMOUNT) fail("a network that never claimed", l0);
+if (l0.nextAt !== null || BigInt(l0.amount) !== AMOUNT) bail("a network that never claimed", l0);
 log(`faucet ${short(FAUCET)} holds ${sol(before)} SOL; the page is told ${sol(BigInt(l0.left))} left`);
 
 // a claim: 0.1 SOL lands, paid by the faucet alone
@@ -153,29 +153,29 @@ const ipA = net();
 const t0 = Date.now();
 const a = expect(await claim(A.address, ipA), 200);
 log(`claim: ${short(A.address)} got ${sol(BigInt(a.lamports))} SOL in ${secs(t0)} s, tx ${a.sig}`);
-if (BigInt(a.lamports) !== AMOUNT) fail("not 0.1 SOL", a);
-if (Math.abs(a.nextAt - (t0 + DAY)) > 120_000) fail("the next claim isn't a day on", a);
+if (BigInt(a.lamports) !== AMOUNT) bail("not 0.1 SOL", a);
+if (Math.abs(a.nextAt - (t0 + DAY)) > 120_000) bail("the next claim isn't a day on", a);
 const l1 = await left(ipA);
-if (BigInt(l1.left) !== before - AMOUNT - FEE - RENT - FEE) fail("what's left didn't fall by the claim at once", l1);
-if (l1.nextAt !== a.nextAt || (await left(net())).nextAt !== null) fail("the next claim isn't told to this network alone", l1);
+if (BigInt(l1.left) !== before - AMOUNT - FEE - RENT - FEE) bail("what's left didn't fall by the claim at once", l1);
+if (l1.nextAt !== a.nextAt || (await left(net())).nextAt !== null) bail("the next claim isn't told to this network alone", l1);
 log(`  the page is told ${sol(BigInt(l1.left))} left at once, and this network when it may ask again`);
-if ((await balance(A.address)) !== AMOUNT) fail("the wallet doesn't hold 0.1 SOL");
+if ((await balance(A.address)) !== AMOUNT) bail("the wallet doesn't hold 0.1 SOL");
 const tx = await rpc.getTransaction(a.sig, { encoding: "json", maxSupportedTransactionVersion: 0, commitment: "confirmed" }).send();
 const keys = tx.transaction.message.accountKeys;
 const at = keys.indexOf(A.address);
 const got = BigInt(tx.meta.postBalances[at]) - BigInt(tx.meta.preBalances[at]);
 const paid = BigInt(tx.meta.preBalances[0]) - BigInt(tx.meta.postBalances[0]);
 log(`  on chain: fee payer ${short(keys[0])}, the wallet +${sol(got)}, the faucet -${sol(paid)} (fee ${tx.meta.fee}), ${keys.length} accounts`);
-if (keys[0] !== FAUCET || got !== AMOUNT || paid !== AMOUNT + BigInt(tx.meta.fee) || keys.length !== 3) fail("the transfer isn't the faucet's 0.1 SOL", tx.meta);
+if (keys[0] !== FAUCET || got !== AMOUNT || paid !== AMOUNT + BigInt(tx.meta.fee) || keys.length !== 3) bail("the transfer isn't the faucet's 0.1 SOL", tx.meta);
 
 // refusals, each w/ when to ask again
 const ipB = net();
 const again = expect(await claim(A.address, ipB), 429, "This wallet claimed today.");
-if (again.nextAt !== a.nextAt) fail("the same wallet's next claim differs", again);
+if (again.nextAt !== a.nextAt) bail("the same wallet's next claim differs", again);
 log(`the same wallet from another network: ${again.status} "${again.error}" next ${new Date(again.nextAt).toISOString()}`);
 const B = await fresh();
 const sameNet = expect(await claim(B.address, ipA), 429, "Your network claimed today.");
-if (sameNet.nextAt !== a.nextAt) fail("the network's next claim differs", sameNet);
+if (sameNet.nextAt !== a.nextAt) bail("the network's next claim differs", sameNet);
 log(`another wallet from the same network: ${sameNet.status} "${sameNet.error}"`);
 const b = expect(await claim(B.address, ipB), 200);
 log(`that wallet from its own network: paid, tx ${short(b.sig)}`);
@@ -186,7 +186,7 @@ const ipC = net();
 const both = await Promise.all([claim(C.address, ipC), claim(D.address, ipC)]);
 const won = both.filter((r) => r.status === 200);
 const lost = both.filter((r) => r.status === 429 && r.error === "Your network claimed today.");
-if (won.length !== 1 || lost.length !== 1) fail("two at once from one network weren't one paid and one refused", both);
+if (won.length !== 1 || lost.length !== 1) bail("two at once from one network weren't one paid and one refused", both);
 log(`two wallets at once from one network: ${both.map((r) => r.status).join(" and ")}`);
 
 // bad asks
@@ -197,16 +197,16 @@ log(`refused: a bad address (${bad.error}), the faucet's own (${self.error}), a 
 
 // the log: every paid claim, no network addresses
 const lines = readFileSync(LOG, "utf8").trim().split("\n").map((l) => JSON.parse(l));
-for (const sig of [a.sig, b.sig, won[0].sig]) if (!lines.some((l) => l.sig === sig)) fail(`no log line for ${sig}`);
-if (lines.some((l) => Object.keys(l).some((k) => !["at", "wallet", "lamports", "sig"].includes(k)))) fail("a log line holds more than the claim");
+for (const sig of [a.sig, b.sig, won[0].sig]) if (!lines.some((l) => l.sig === sig)) bail(`no log line for ${sig}`);
+if (lines.some((l) => Object.keys(l).some((k) => !["at", "wallet", "lamports", "sig"].includes(k)))) bail("a log line holds more than the claim");
 log(`log: ${lines.length} lines, this run's 3 claims in it, fields at/wallet/lamports/sig only`);
 
 // every wallet gives its SOL back
 const back = await giveAllBack();
 const after = await balance(FAUCET);
 log(`given back ${sol(back)} SOL; the faucet ${sol(before)} -> ${sol(after)}, spent ${sol(before - after)} on fees`);
-if (before - after !== 6n * FEE) fail(`the faucet spent ${before - after}, not 3 claims' and 3 returns' fees`);
-for (const w of wallets) if ((await balance(w.address)) !== 0n) fail(`${w.address} still holds SOL`);
+if (before - after !== 6n * FEE) bail(`the faucet spent ${before - after}, not 3 claims' and 3 returns' fees`);
+for (const w of wallets) if ((await balance(w.address)) !== 0n) bail(`${w.address} still holds SOL`);
 await leftIs(after - RENT - FEE, "after the returns");
 log("what's left follows the returns");
 log("ok");

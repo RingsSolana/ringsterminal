@@ -5,8 +5,8 @@ import { BoundedMap } from "@/server/bounded";
 import { env } from "@/server/env";
 import { ApiError, handle } from "@/server/http";
 
-const FORWARD_REQUEST = (h: string) => h === "content-type" || h === "accept" || h === "x-sync" || h === "x-async" || h.startsWith("spr-");
-const FORWARD_RESPONSE = (h: string) => h === "content-type" || h === "retry-after" || h.startsWith("spr-");
+const forwardsRequestHeader = (h: string) => h === "content-type" || h === "accept" || h === "x-sync" || h === "x-async" || h.startsWith("spr-");
+const forwardsResponseHeader = (h: string) => h === "content-type" || h === "retry-after" || h.startsWith("spr-");
 
 // Only the requests the SDK (@heliuslabs/spr) really makes under /v1/spr go through to helius. Recheck this list on
 // every SDK upgrade, a refused path gets logged once.
@@ -25,7 +25,7 @@ const PROVING_KEY = /^[a-z0-9_]{1,64}$/; // a proving key's file name w/o ".key"
 type Kind = "prove" | "status" | "other";
 // which SDK request this is, null if the SDK never makes it. matched per segment as next hands them over (decoded), so
 // an empty segment, "." or "..", or a "/" inside one never passes
-function kindOf(method: string, path: string[]): Kind | null {
+function requestKind(method: string, path: string[]): Kind | null {
   if (path.some((s) => s === "" || s === "." || s === "..")) return null;
   const [first, key, last] = path;
   if (path.length === 1) return (method === "POST" && INDEXER.has(first)) || (method === "GET" && PROVER_GET.has(first)) ? "other" : null;
@@ -47,7 +47,7 @@ async function forward(req: Request, path: string[]) {
   // same-site only. a GET or a text/plain POST needs no preflight, so another site's page could have its visitors'
   // browsers send requests here
   if (req.headers.get("sec-fetch-site") === "cross-site") throw new ApiError(403, "Not allowed from another site.");
-  const kind = kindOf(req.method, path);
+  const kind = requestKind(req.method, path);
   if (!kind) {
     logRefused(req.method, path);
     throw new ApiError(404, "Not found.");
@@ -60,7 +60,7 @@ async function forward(req: Request, path: string[]) {
   target.searchParams.set("api-key", env().heliusKey);
   const headers = new Headers();
   req.headers.forEach((v, k) => {
-    if (FORWARD_REQUEST(k.toLowerCase())) headers.set(k, v);
+    if (forwardsRequestHeader(k.toLowerCase())) headers.set(k, v);
   });
   const body = req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer();
   // a timeout or a dropped connection is a 504, not a 500 with a logged stack. a proof can take minutes (nginx waits
@@ -81,7 +81,7 @@ async function forward(req: Request, path: string[]) {
   }
   const out = new Headers({ "cache-control": "no-store" });
   res.headers.forEach((v, k) => {
-    if (FORWARD_RESPONSE(k.toLowerCase())) out.set(k, v);
+    if (forwardsResponseHeader(k.toLowerCase())) out.set(k, v);
   });
   return new Response(bytes, { status: res.status, headers: out });
 }

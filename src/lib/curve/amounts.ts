@@ -1,7 +1,8 @@
 // token and SOL amounts as typed and shown on the coin pages
 import * as F from "@/lib/format";
 
-const TOKEN = 1e6;
+// base units in one token, every curve coin has 6 decimals
+export const TOKEN = 1e6;
 
 // rounded, not cut: a holding typed back in has to come out as every last unit
 export const baseOf = (tokens: string) => {

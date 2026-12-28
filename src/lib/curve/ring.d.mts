@@ -241,7 +241,7 @@ export type RpcCurveTx = {
 export type CurveTx = HistoryRecord | PageRecord | RpcCurveTx;
 // one of the ring's own trades as the served history has it, time = its block's. hand ins are sells w/ handIn set. a
 // pair coin's: sol is what went into or came out of the swap, pair what the curve took or paid (fee in the pair coin)
-export type OwnTrade = { sig: string; slot: number; time?: number; handIn?: boolean; pair?: string } & Text<Pick<TradeEvent, "mint" | "buy" | "sol" | "tokens" | "fee" | "relayFee">>;
+export type OwnTrade = { sig: string; slot: number; at: number; time?: number; handIn?: boolean; pair?: string } & Text<Pick<TradeEvent, "mint" | "buy" | "sol" | "tokens" | "fee" | "relayFee">>;
 export type Quote = { solIn: bigint; fee: bigint; net: bigint; tokensOut: bigint; bonds: boolean };
 export type Boost = { sol: bigint; burned: bigint; rest: bigint };
 export type SellQuote = { gross: bigint; fee: bigint; solOut: bigint; tokensIn: bigint };
@@ -326,6 +326,7 @@ export function ringFetch(base?: typeof fetch): typeof fetch;
 export function mainPoolNotes(client: Client, owner: Keypair, asset: Address, slot?: bigint | number): Promise<WalletUtxo[]>;
 export function mainPoolSol(client: Client, owner: Keypair, slot?: bigint | number): Promise<WalletUtxo[]>;
 export function setRelayerIx(a: { payer: Address; authority: Address; relayer: Address }): Promise<Ix>;
+export function initRingIx(a: { payer: Address; authority: Address }): Promise<Ix>;
 export function closeCurveIx(a: { authority: Address; mint: Address; to: Address }): Promise<Ix>;
 // nb: the account readers use Buffer's readBigUInt64LE etc, a plain Uint8Array won't do
 export function readConfig(d: Buffer): Address;
@@ -353,7 +354,7 @@ export function stakeAddress(mint: Address, key: Address): Promise<Address>;
 export function readStake(d: Buffer): StakeAccount;
 export function payoutLink(record: Bytes, next: Bytes): Bytes;
 export function payoutChain(records: Bytes[]): Bytes[];
-export function stakeIx(c: Curve, relayer: Address, payment: Payment): Promise<Ix>;
+export function stakeIx(c: Curve, relayer: Address, payment: Payment & { terms: Terms }): Promise<Ix>;
 export function payoutIx(c: Curve, key: Address, o: { tree: Address; relayer: Address; record: Bytes; next: Bytes; fee: bigint }): Promise<Ix>;
 export function refillIx(mint: Address, key: Address, o: { relayer: Address; head: Bytes; relayFee: bigint }): Promise<Ix>;
 export function unstakeIx(c: Curve, o: { key: Address; tree: Address; relayer: Address; dueTo: Address; tokensTo: Bytes; solTo: Bytes; relayFee: bigint }): Promise<Ix>;
@@ -365,6 +366,7 @@ export function borrowIx(c: Curve, tree: Address, payment: Payment, o: { minOut?
 export function repayIx(c: Curve, payment: Payment, o: Repay): Promise<Ix>;
 export function borrowPairIx(c: Curve, tree: Address, payment: Payment, o: { minOut?: bigint; relayer: Address } & Partial<Terms>): Promise<Ix>;
 export function repayPairIx(c: Curve, payment: Payment, o: Repay): Promise<Ix>;
+export function compileTx(o: { feePayer: Address; lifetime: { blockhash: string; lastValidBlockHeight: bigint }; instructions: readonly Ix[]; cu: number }): Transaction;
 // the kit Transaction a relayer sends a key-signed ix in
 export function keySignedTx(ix: Ix, relayer: Address, lifetime: { blockhash: string; lastValidBlockHeight: bigint | number | string }): Transaction;
 export function keySignature(tx: Transaction, seed: Bytes): Bytes;
@@ -482,10 +484,10 @@ export class RingWallet {
     // relayFee is the relayer's, except on "create-buy": there it's the first buy's lamports (see Terms)
     trade?: {
       side: "buy" | "sell" | "hand-in" | "create" | "create-buy" | "stake" | "borrow" | "repay" | "buy-pair" | "sell-pair" | "create-pair" | "create-buy-pair";
-      mint: Address; relayFee?: bigint; creator?: boolean; key?: Address; minRate?: bigint; pairMint?: Address;
+      mint: Address; relayFee?: bigint; creator?: boolean; key?: Address; minRate?: bigint; pairMint?: Address; records?: number;
     };
     expiry?: number; prover?: Client;
-  }): Promise<Payment>;
+  }): Promise<Payment>; // notes not current or indexed yet: throws an Error with settling: true
   topUp(o: { owner: Keypair; notes: readonly WalletUtxo[]; relayer: Address; relayFee: bigint; asset?: Address }): Promise<{ data: Bytes; accounts: Meta[]; spends: readonly WalletUtxo[]; utxo: Note }>;
   indexed(u: Note, ms?: number): Promise<boolean>;
   settle(spends: Note[], ...created: (Note | undefined)[]): Note[];
@@ -497,26 +499,22 @@ export class RingWallet {
   buyPiece(c: Curve, proofs: BuyProof[], i: number, pay: Payment, o: Finish): BuyPiece;
   sellProofs(o: { c: Curve; plan: Part[]; relayer: Address }): Promise<SellProof[]>;
   sellPiece(c: Curve, proofs: SellProof[], i: number, pay: Payment, o: Finish): SellPiece;
-  buyPieces(o: { c: Curve; curve: Reserves | Promise<Reserves>; amount: bigint; relayer: Address; slippageBps?: bigint }): Promise<Ready<BuyPiece>[]>;
   buyInPieces(o: { c: Curve; curve: Reserves | Promise<Reserves>; amount: bigint; relayer: Address; slippageBps?: bigint }): Promise<BuyPiece[]>;
+  // bought, sold and handedIn book nothing and throw a TypeError on logs without their event
   bought(p: BuyPiece, logs: readonly string[], mint: Address): TradeEvent;
   sellPlan<R = Reserves>(mint: Address, amount: bigint, curve: R | Promise<R>, worth?: (r: R, part: bigint) => bigint): Promise<Part[]>;
-  sellPieces(o: { c: Curve; curve: Reserves | Promise<Reserves>; amount: bigint; plan?: Part[]; relayer: Address; slippageBps?: bigint }): Promise<Ready<SellPiece>[]>;
   sellInPieces(o: { c: Curve; curve: Reserves | Promise<Reserves>; amount: bigint; plan?: Part[]; relayer: Address; slippageBps?: bigint }): Promise<SellPiece[]>;
-  sellPayment(c: Curve, p: Part, relayFee: bigint, relayer: Address, expiry?: number, prover?: Client): Promise<Payment>;
   sold(p: SellPiece, logs: readonly string[]): TradeEvent;
   handInPlan(mint: Address, amount: bigint, floor: Floor | Promise<Floor>): Promise<Part[]>;
   handInProofs(o: { c: Curve; plan: Part[]; relayer: Address }): Promise<SellProof[]>;
   handInPiece(c: Curve, proofs: SellProof[], i: number, pay: Payment, o: { floor: Floor; relayer: Address }): HandInPiece;
-  handInPieces(o: { c: Curve; floor: Floor | Promise<Floor>; amount: bigint; plan?: Part[]; relayer: Address }): Promise<Ready<HandInPiece>[]>;
   handInInPieces(o: { c: Curve; floor: Floor | Promise<Floor>; amount: bigint; plan?: Part[]; relayer: Address }): Promise<HandInPiece[]>;
-  handInPayment(c: Curve, p: Part, relayFee: bigint, relayer: Address, expiry?: number, prover?: Client): Promise<Payment>;
   handedIn(p: HandInPiece, logs: readonly string[], asset?: Address): HandedInEvent;
   tokenPayment(o: { side: "sell" | "hand-in"; c: Curve; p: Part; relayFee: bigint; relayer: Address; expiry?: number; prover?: Client }): Promise<Payment>;
   retryUnlisted<T>(pay: () => Promise<T>): Promise<T>;
   stakesFor(mint: Address): number;
   stakePlan(o: { c: Curve; amount: bigint }): Promise<StakePlan>;
-  stakePiece(o: { c: Curve; plan: StakePlan; relayer: Address }): Promise<StakePiece>;
+  stakePiece(o: { c: Curve; plan: StakePlan; relayer: Address; records?: number }): Promise<StakePiece>;
   parked(c: Curve, amount: bigint, what: "stake" | "loan", addressOf: (mint: Address, key: Address) => Promise<Address>): Promise<{ list: Note[]; tokens: bigint; key: Address; address: Address; has: bigint }>;
   loanPlan(o: { c: Curve; amount: bigint }): Promise<LoanPlan>;
   borrowPiece(o: { c: Curve; plan: LoanPlan; relayer: Address; minOut: bigint }): Promise<BorrowPiece>;
@@ -532,7 +530,7 @@ export class RingWallet {
   seedOf(entry: RingStake | RingCreator | RingLoan): Bytes;
   exitPieces(o: { to: Address; amount: bigint; relayer: Address }): Promise<Ready<ExitPiece>[]>;
   exitInPieces(o: { to: Address; amount: bigint; relayer: Address }): Promise<ExitPiece[]>;
-  exited(p: ExitPiece | Move): void;
+  exited(p: { pay: Payment; made?: Note[] }): void;
   strays(fee: bigint): NoteSet[];
   moves(fee: bigint): number;
   moveIn(set: NoteSet, o: { relayer: Address; prover?: Client }): Promise<Move>;

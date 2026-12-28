@@ -69,8 +69,8 @@ export class RingsSession {
   static async open(input: { wallet: WalletSigner; root: Uint8Array; origin: string; host: string; network: Network; browser: boolean; quiet?: boolean }): Promise<RingsSession | null> {
     const keys = keysFromRoot(input.wallet.address, input.root);
     const api = new Api(input.browser ? "" : input.origin, input.browser);
-    const now = await api.call<{ wallet: string | null }>("/api/auth/session").catch(() => ({ wallet: null }));
-    if (now.wallet !== input.wallet.address) {
+    const signedIn = await api.call<{ wallet: string | null }>("/api/auth/session").catch(() => ({ wallet: null }));
+    if (signedIn.wallet !== input.wallet.address) {
       let resumed = false;
       try {
         const { nonce, issuedAt } = await api.call<{ nonce: string; issuedAt: string }>("/api/auth/nonce", { method: "POST" });
@@ -78,7 +78,7 @@ export class RingsSession {
         await api.call("/api/auth/resume", { body: { message, signature: b64(ed25519.sign(utf8(message), keys.msg.edSecret)) } });
         resumed = true;
       } catch {
-        resumed = false;
+        // no resume, the wallet signs in instead (unless quiet)
       }
       if (!resumed) {
         if (input.quiet) return null;

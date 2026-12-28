@@ -10,11 +10,12 @@ import * as pairs from "@/lib/curve/pairs.mjs";
 import type { Pool } from "@/lib/curve/pairs.mjs";
 import { CurveError, curveSdk, errorText, faucetClaim, faucetLeft, readCoin, readPairPool, type PieceUpdate } from "@/lib/curve/member";
 import { useRing } from "@/lib/curve/useRing";
+import { heldText } from "@/lib/curve/amounts";
 import * as F from "@/lib/format";
 import { ACCOUNT_FEE_FLOAT, buildDeposit, depositFeeFloat, publicSol, publicTokens, sendWire, SOL_MINT } from "@/core/chain";
 import { NETWORK, solscanTx } from "@/lib/network";
 import { cancelledText, useRings } from "@/lib/rings";
-import { logoOf, PAIRS, pairUnit, SOL_UNIT, unitOf, unitText, useCurveCoins, type Unit } from "./shared";
+import { copyText, logoOf, PAIRS, pairUnit, SOL_UNIT, unitOf, unitText, useCurveCoins, type Unit } from "./shared";
 import { useCurveRingRewards } from "./useCurveRingRewards";
 
 type Kind = "entry" | "exit";
@@ -51,7 +52,7 @@ const exactSol = (l: bigint, decimals = 9) => {
 };
 // exact decimal parse, no floats involved. extra digits past the last place are dropped
 const exactLamports = (v: string, decimals = 9) => {
-  const m = new RegExp(`^(\\d*)\\.?(\\d{0,${decimals}})\\d*$`).exec(String(v).replace(/,/g, "").trim());
+  const m = new RegExp(`^(\\d*)\\.?(\\d{0,${decimals}})\\d*$`).exec(v.replace(/,/g, "").trim());
   return m ? BigInt(m[1] || 0) * 10n ** BigInt(decimals) + BigInt(m[2].padEnd(decimals, "0")) : 0n;
 };
 const errText = (e: unknown) => cancelledText(errorText(e));
@@ -209,8 +210,9 @@ export function useCurveRing() {
   const pieceView = (pieces: Action["pieces"], u: PieceUpdate, unit: Unit) => {
     const size = u.amount === undefined ? "" : unitText(u.amount, unit, 4);
     const text = u.state === "refused" ? (u.error?.message ?? size) : u.state === "unknown" ? `${size} sent; its answer was lost, so the chain is checked` : size;
-    pieces[u.n] = { n: u.n + 1, state: u.state, text, href: u.sig ? solscanTx(u.sig) : null };
-    return [...pieces];
+    const next = [...pieces];
+    next[u.n] = { n: u.n + 1, state: u.state, text, href: u.sig ? solscanTx(u.sig) : null };
+    return next;
   };
 
   // one amount of SOL or the add card's pair coin into the ring, always through the Rings balance. whatever that can't
@@ -376,10 +378,12 @@ export function useCurveRing() {
   }, [rings.address, tank, drip]);
 
   return useMemo(() => {
+    // version and ringState are only here to redo this when the ring changes
     void version;
+    void ringState;
     const byMint = new Map((board ?? []).map((c) => [c.mint, c]));
     const all = member?.coins() ?? [];
-    const held = all.filter((c) => !PAIRS.has(c.mint));
+    const coins = all.filter((c) => !PAIRS.has(c.mint));
     const solHeld = member?.sol() ?? 0n;
     const fee = 10_000n; // lamports, a rough relay fee
     // a pair coin balance, worth what its pool gives in SOL for it
@@ -426,15 +430,15 @@ export function useCurveRing() {
       balance: {
         sol: F.sol(solHeld, 4),
         solUsd: null,
-        coinsValue: held.length && held.every((c) => c.mint in values) ? F.sol(held.reduce((t, c) => t + values[c.mint], 0n), 4) : null,
-        coins: held.map((c) => {
+        coinsValue: coins.length && coins.every((c) => c.mint in values) ? F.sol(coins.reduce((t, c) => t + values[c.mint], 0n), 4) : null,
+        coins: coins.map((c) => {
           const b = byMint.get(c.mint);
           return {
             mint: c.mint,
             tk: b ? `$${b.symbol}` : F.shortAddress(c.mint),
             name: b?.name ?? "",
             img: b?.image ?? null,
-            amount: F.amount(Number(c.amount) / 1e6, 2),
+            amount: heldText(c.amount),
             valueSol: F.sol(values[c.mint] ?? 0n, 4),
             href: coinHref(c.mint),
           };
@@ -497,7 +501,7 @@ export function useCurveRing() {
       onRescan: () => void rescan(),
       onForget: () => void close(),
       onUnlockRings: () => void rings.unlock(),
-      onCopy: (text: string) => void navigator.clipboard?.writeText(text).catch(() => {}),
+      onCopy: copyText,
       ringRewards,
     };
   }, [version, board, member, ringState, walletSol, ringsSol, accountSol, values, pools, outAsset, addAsset, addHeld, amounts, rings, action, scan, faucet, add, exit, claimFaucet, rescan, close, ringRewards]);

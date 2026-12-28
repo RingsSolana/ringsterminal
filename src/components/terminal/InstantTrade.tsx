@@ -267,7 +267,7 @@ export function InstantTradePanel(props: InstantTradeProps) {
     if (!(pct > 0) || reason("sell")) return;
     void go("sell", (holding * Math.min(100, pct)) / 100, "TOKEN", `${num(pct)}%`, Math.min(100, pct));
   };
-  const initials = () => {
+  const sellInitial = () => {
     const net = props.priceSol * (1 - Math.min(9_900, props.feeBps ?? 0) / 10_000);
     if (reason("sell") || !pos || !(net > 0)) return;
     const want = Math.max(0, pos.boughtSol - pos.soldSol) / net, back = Math.min(holding, want);
@@ -284,7 +284,7 @@ export function InstantTradePanel(props: InstantTradeProps) {
       const b = ["KeyQ", "KeyW", "KeyE", "KeyR"].indexOf(e.code), s = ["KeyA", "KeyS", "KeyD", "KeyF"].indexOf(e.code);
       if (b >= 0) buy(b);
       else if (s >= 0) sell(s);
-      else if (e.code === "KeyG") initials();
+      else if (e.code === "KeyG") sellInitial();
       else return;
       e.preventDefault();
     };
@@ -443,7 +443,7 @@ export function InstantTradePanel(props: InstantTradeProps) {
             {grid("sell")}
             <div style={{ display: "flex", alignItems: "center" }}>
               {settingsLine("sell")}
-              <button type="button" aria-disabled={!!reason("sell") || !pos} title={reason("sell") ?? (!pos ? "No buy to get back yet" : `Sell back what you put in (${fine(Math.max(0, pos.boughtSol - pos.soldSol))} SOL)${p.hotkeys ? " (key G)" : ""}`)} onClick={initials} style={{ marginLeft: "auto", padding: 0, background: "transparent", border: 0, color: DOWN, fontSize: 12, fontWeight: 500, cursor: reason("sell") || !pos ? "not-allowed" : "pointer", opacity: reason("sell") || !pos ? 0.55 : 1 }}>Sell init.</button>
+              <button type="button" aria-disabled={!!reason("sell") || !pos} title={reason("sell") ?? (!pos ? "No buy to get back yet" : `Sell back what you put in (${fine(Math.max(0, pos.boughtSol - pos.soldSol))} SOL)${p.hotkeys ? " (key G)" : ""}`)} onClick={sellInitial} style={{ marginLeft: "auto", padding: 0, background: "transparent", border: 0, color: DOWN, fontSize: 12, fontWeight: 500, cursor: reason("sell") || !pos ? "not-allowed" : "pointer", opacity: reason("sell") || !pos ? 0.55 : 1 }}>Sell init.</button>
             </div>
           </>
         )}

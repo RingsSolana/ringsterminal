@@ -168,8 +168,8 @@ async function readRegistry(commitment: string): Promise<Scan> {
     return listing;
   };
   const had = scanEntry(commitment).listing;
-  const now = had && (await counter());
-  if (had && now && registeredCount(now.value) > 0 && had.count >= registeredCount(now.value)) return keep({ ...had, slot: Math.max(had.slot, now.slot) });
+  const counted = had && (await counter());
+  if (had && counted && registeredCount(counted.value) > 0 && had.count >= registeredCount(counted.value)) return keep({ ...had, slot: Math.max(had.slot, counted.slot) });
   for (let tries = 1; ; tries++) {
     const [u, c] = await Promise.all([
       ask("getProgramAccounts", [SPP_PROGRAM, { ...at, withContext: true, encoding: "base64", filters: [{ dataSize: 48 }, { memcmp: { offset: 0, encoding: "base64", bytes: "BQ==" } }] }]),

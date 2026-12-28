@@ -6,7 +6,7 @@ import { siteOrigin } from "../lib/hosts";
 import { BoundedMap } from "./bounded";
 import { one, query } from "./db";
 import { env } from "./env";
-import { ApiError, rateLimit, rateUsed, readCapped, warnEvery } from "./http";
+import { ApiError, cookieOf, rateLimit, rateUsed, readCapped, warnEvery } from "./http";
 
 export interface Account {
   kind: SocialKind;
@@ -58,9 +58,9 @@ const busy = (kind: SocialKind) => new ApiError(503, `${SOCIAL_NAME[kind]} can't
 // display name minus control, invisible and direction chars
 const clean = (v: unknown) => (typeof v === "string" ? v.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, "").trim().slice(0, 60) : "");
 const PICTURES = new Set(["avatars.githubusercontent.com", "pbs.twimg.com", "abs.twimg.com"]);
-async function picture(address: unknown, a: App): Promise<string | null> {
+async function fetchPicture(url: unknown, a: App): Promise<string | null> {
   try {
-    const u = new URL(String(address));
+    const u = new URL(String(url));
     const stand = standIns() && u.origin === new URL(a.api).origin;
     if (!stand && !(u.protocol === "https:" && PICTURES.has(u.hostname))) return null;
     if (u.hostname === "avatars.githubusercontent.com") u.searchParams.set("s", "96");
@@ -74,11 +74,11 @@ async function picture(address: unknown, a: App): Promise<string | null> {
   }
 }
 type User = Record<string, unknown> | undefined;
-async function account(kind: SocialKind, a: App, u: User): Promise<Account | null> {
+async function fetchAccount(kind: SocialKind, a: App, u: User): Promise<Account | null> {
   const id = String(u?.id ?? "");
   const name = String((kind === "github" ? u?.login : u?.username) ?? "");
   if (!/^\d{1,20}$/.test(id) || !name) return null;
-  return { kind, id, name, display: clean(u!.name) || name, avatar: await picture(kind === "github" ? u!.avatar_url : u!.profile_image_url, a) };
+  return { kind, id, name, display: clean(u!.name) || name, avatar: await fetchPicture(kind === "github" ? u!.avatar_url : u!.profile_image_url, a) };
 }
 
 const GITHUB = { accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28" };
@@ -126,7 +126,7 @@ export async function accountNamed(kind: SocialKind, name: string, ip: string | 
   const a = appOf(kind);
   const u = await userAt(kind, a, kind === "github" ? `/users/${encodeURIComponent(name)}` : `/2/users/by/username/${encodeURIComponent(name)}?user.fields=profile_image_url`, ip);
   if (kind === "github" && u && u.type !== "User") throw new ApiError(400, `@${name} is ${u.type === "Organization" ? "an organization" : "not a person"} on GitHub: nobody can sign in as it. Use a person's account.`);
-  const got = u ? await account(kind, a, u) : null;
+  const got = u ? await fetchAccount(kind, a, u) : null;
   accountCache[kind].set(k, { at: Date.now(), account: got });
   return got;
 }
@@ -166,7 +166,7 @@ export async function refreshHandles(coins: { mint: string; key: string }[], log
     if (!a) continue;
     const u = await userAt(r.kind, a, r.kind === "github" ? `/user/${r.target}` : `/2/users/${r.target}`, null).catch(() => undefined);
     if (u === undefined) continue;
-    const current = await account(r.kind, a, u ?? undefined);
+    const current = await fetchAccount(r.kind, a, u ?? undefined);
     await query("update curve_redirects set name = coalesce($3, name), named_at = now() where kind = $1 and target = $2", [r.kind, r.target, current?.name ?? null]);
     await keepPicture(r.kind, r.target, current?.avatar ?? null);
     if (!current) log(`${r.kind} account ${r.target} can't be found any more: its coins keep its last handle`);
@@ -181,11 +181,6 @@ const SESSION = "rings_curve_claim";
 const SESSION_S = 2 * 3600;
 const cookie = (name: string, value: string, seconds: number, site: "Lax" | "Strict") =>
   `${name}=${value}; Path=${PATH}; HttpOnly; SameSite=${site}; Max-Age=${seconds}${process.env.NODE_ENV === "production" ? "; Secure" : ""}`;
-const cookieOf = (req: Request, name: string) =>
-  (req.headers.get("cookie") ?? "")
-    .split(/;\s*/)
-    .find((c) => c.startsWith(`${name}=`))
-    ?.slice(name.length + 1);
 const sha = (s: string) => createHash("sha256").update(s).digest();
 const random = (bytes: number) => randomBytes(bytes).toString("base64url");
 const callback = (kind: SocialKind, origin: string) => `${origin}${PATH}/callback/${kind}`;
@@ -248,7 +243,7 @@ export async function finishSignIn(kind: SocialKind, req: Request, origin: strin
     console.warn(warning(`${kind} sign-in: who it is answered ${me?.status ?? "nothing"}`));
     return "failed";
   }
-  return (await account(kind, a, kind === "x" ? (me.body.data as User) : me.body)) ?? "failed";
+  return (await fetchAccount(kind, a, kind === "x" ? (me.body.data as User) : me.body)) ?? "failed";
 }
 
 // ---------------------------------------------------------------- session ----

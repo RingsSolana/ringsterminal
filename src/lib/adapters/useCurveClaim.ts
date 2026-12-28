@@ -8,7 +8,7 @@ import { ADDRESS, SOCIAL_NAME, isSocial, redirectWords, type SocialKind } from "
 import { usePoll } from "@/lib/hooks";
 import * as F from "@/lib/format";
 import { solscanTx } from "@/lib/network";
-import { cutAddress, pairUnit, SOL_UNIT, sums, unitText, type ApiCoin } from "./shared";
+import { copyText, cutAddress, pairUnit, SOL_UNIT, sums, unitText, type ApiCoin } from "./shared";
 
 type Account = { kind: SocialKind; id: string; name: string; display: string; avatar: string | null };
 type Payment = { at: string; amount: string; wallet: string; sig: string | null; state: "sending" | "sent"; mint: string };
@@ -27,8 +27,8 @@ const PROBLEMS: Record<string, string> = {
   failed: "Signing in didn't work. Try again.",
 };
 
-// GET without a body, POST with one. a refusal comes back as a plain Error with the server's text
-async function claimApi(body?: Record<string, unknown>) {
+// GET without a body, POST with one, T being its answer. a refusal comes back as a plain Error with the server's text
+async function claimApi<T = unknown>(body?: Record<string, unknown>): Promise<T> {
   const r = await fetch("/api/curve/claim", body ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {});
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(j.error ?? "Rings didn't answer. Try again.");
@@ -46,7 +46,7 @@ export function useCurveClaim() {
 
   const read = useCallback(async () => {
     try {
-      setAnswer(await claimApi());
+      setAnswer(await claimApi<Answer>());
     } catch (e) {
       setAnswer((a) => a ?? { kinds: [], account: null });
       setStatus((s) => s ?? { tone: "failed", text: (e as Error).message, href: null });
@@ -59,8 +59,7 @@ export function useCurveClaim() {
     const p = q.get("problem");
     if (p) {
       const kind = q.get("with");
-      setProblem(PROBLEMS[p] ?? PROBLEMS.failed!);
-      if (p === "failed" && isSocial(kind)) setProblem(`Signing in with ${SOCIAL_NAME[kind]} didn't work. Try again.`);
+      setProblem(p === "failed" && isSocial(kind) ? `Signing in with ${SOCIAL_NAME[kind]} didn't work. Try again.` : (PROBLEMS[p] ?? PROBLEMS.failed!));
       history.replaceState(null, "", location.pathname);
     }
   }, []);
@@ -92,7 +91,7 @@ export function useCurveClaim() {
     setWalletError(null);
     setStatus({ tone: "busy", text: `Sending to ${cutAddress(to)}`, href: null });
     try {
-      const r = await claimApi({ action: "claim", wallet: to });
+      const r = await claimApi<{ claims: number }>({ action: "claim", wallet: to });
       setStatus({ tone: "busy", text: `Sending ${r.claims === 1 ? "one payment" : `${r.claims} payments`} to ${cutAddress(to)}`, href: null });
       await read();
     } catch (e) {
@@ -160,7 +159,7 @@ export function useCurveClaim() {
         setWalletError(null);
       },
       onClaim: () => void claim(),
-      onCopy: (text: string) => void navigator.clipboard?.writeText(text).catch(() => {}),
+      onCopy: copyText,
     };
   }, [answer, board, problem, wallet, walletError, busy, status, claim, signOut]);
 }

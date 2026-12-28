@@ -9,7 +9,7 @@ import { feeText } from "@/lib/curve/opening";
 import { feeProps } from "@/lib/curve/fees";
 import { redirectName } from "@/lib/curve/redirect";
 import { useQuickBuy } from "@/lib/curve/quickBuy";
-import { listState, money, NEW_CURVE_TEXT, PAIRS, quoteOf, solShort, unitMoney, unitOf, unitShort, useCurveCoins, worthOf, type ApiCoin } from "./shared";
+import { copyText, listState, money, NEW_CURVE_TEXT, PAIRS, quoteOf, solShort, unitMoney, unitOf, unitShort, useCurveCoins, worthOf, type ApiCoin } from "./shared";
 
 type Tab = "all" | "new" | "curve" | "pool" | "pair";
 type Sort = "new" | "mcap" | "vol" | "progress";
@@ -130,7 +130,7 @@ export function useCurveBoard() {
       },
       onLoadMore: () => setLimit((n) => n + PAGE),
       onRetry: () => void reload(),
-      onCopy: (v: string) => void navigator.clipboard?.writeText(v).catch(() => {}),
+      onCopy: copyText,
     };
   }, [coins, rate, skew, failed, filter, limit, reload]);
 }
@@ -205,7 +205,7 @@ export function useCurveTerminalBoard() {
       onQuickBuy: (mint: string) => void buy(mint, coins?.find((c) => c.mint === mint)?.symbol),
       onQuickBuyAmount,
       onRetry: () => void reload(),
-      onCopy: (v: string) => void navigator.clipboard?.writeText(v).catch(() => {}),
+      onCopy: copyText,
     };
   }, [coins, rate, skew, failed, filters, sorts, quickBuy, quickPresets, quick, onQuickBuyAmount, buy, reload]);
 }

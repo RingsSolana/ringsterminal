@@ -4,33 +4,19 @@
 //   node scripts/curve-close-devnet.mjs --check [mint ...]   lists the coins and simulates each close: sends nothing
 //   node scripts/curve-close-devnet.mjs [mint ...]           closes those, or every coin
 // works on the test copy's coins; the live program's only w/ CURVE_ID set to it (see curve-devnet-id.mjs)
-import { readFileSync } from "node:fs";
-import {
-  appendTransactionMessageInstructions,
-  createKeyPairSignerFromBytes,
-  createTransactionMessage,
-  getAddressDecoder,
-  getBase64EncodedWireTransaction,
-  getSignatureFromTransaction,
-  pipe,
-  setTransactionMessageFeePayerSigner,
-  setTransactionMessageLifetimeUsingBlockhash,
-  signTransactionMessageWithSigners,
-} from "@solana/kit";
+import { getAddressDecoder, getBase64EncodedWireTransaction, getSignatureFromTransaction } from "@solana/kit";
 import "./curve-devnet-id.mjs";
 import { CONFIG, CURVE, TOKEN, closeCurveIx, closedEvent, curveAccounts } from "./curve-ring.mjs";
-import { devnetRpc, heliusKey } from "./curve-e2e.mjs";
+import { sol } from "./curve-bits.mjs";
+import { deployerSigner, devnetRpc, heliusKey, signedTx } from "./curve-e2e.mjs";
 
 const { KEY, hide } = heliusKey();
 const rpc = await devnetRpc(KEY);
-const deployer = await createKeyPairSignerFromBytes(
-  Uint8Array.from(JSON.parse(readFileSync(new URL("../../onchain/.keys/devnet-deployer.json", import.meta.url), "utf8"))),
-);
+const deployer = await deployerSigner();
 const check = process.argv.includes("--check");
 const only = process.argv.slice(2).filter((a) => !a.startsWith("--"));
 
 const log = (...a) => console.log(...a.map(hide));
-const sol = (l) => (Number(l) / 1e9).toFixed(9);
 const short = (a) => `${a.slice(0, 4)}…${a.slice(-4)}`;
 const json = (v) => JSON.stringify(v, (_, x) => (typeof x === "bigint" ? String(x) : x));
 const dec = getAddressDecoder();
@@ -62,15 +48,7 @@ log("program", CURVE, "|", check ? "checking" : "closing", coins.length, "coins 
 
 async function signed(mint) {
   const ix = await closeCurveIx({ authority: deployer.address, mint, to: deployer.address });
-  const { value: lifetime } = await rpc.getLatestBlockhash({ commitment: "confirmed" }).send();
-  return signTransactionMessageWithSigners(
-    pipe(
-      createTransactionMessage({ version: 0 }),
-      (m) => setTransactionMessageFeePayerSigner(deployer, m),
-      (m) => setTransactionMessageLifetimeUsingBlockhash(lifetime, m),
-      (m) => appendTransactionMessageInstructions([ix], m),
-    ),
-  );
+  return signedTx(rpc, deployer, [ix]);
 }
 
 async function land(tx) {

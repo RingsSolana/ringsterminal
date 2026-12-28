@@ -1,6 +1,7 @@
 // What the member's pages and the server's relay (curveRelay, src/server/curve.ts) have to agree on: an ix as it
-// travels in the body, the key's part of a key-signed one, what a refusal carries next to `error`, and the fees and
-// payout record counts. both sides import it, so nothing in here is browser or node only
+// travels in the body, the key's part of a key-signed one, the payout records a stake or refill brings, what a refusal
+// carries next to `error`, and the fees and payout record counts. both sides import it, so nothing in here is browser
+// or node only
 import type { Address } from "@solana/kit";
 import { b64 } from "@/core/codec";
 import * as ring from "@/lib/curve/ring.mjs";
@@ -16,6 +17,9 @@ export const REFILL_UNDER = 96;
 
 // next to `error` in a refusal or a late answer: ApiError's extra on the server, CurveError's data on the page
 export type RelayExtras = { code?: string; landed?: boolean; sig?: string; until?: number; logs?: string[]; proofFee?: string };
+// what a stake or a refill brings along with its ix: the payout records (base64), and for a refill the payout they
+// start at. the server recieves them as unknown in RelayBody and checks them itself
+export type RelayRecords = { records: string[]; from?: number };
 
 export const wireIx = (ix: Ix) => ({ data: b64(ix.data), accounts: ix.accounts.map((a) => ({ address: a.address, role: a.role })) });
 

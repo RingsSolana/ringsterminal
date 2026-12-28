@@ -3,29 +3,14 @@
 //   node scripts/curve-relayers-devnet.mjs --check          what the config lists: sends nothing
 //   node scripts/curve-relayers-devnet.mjs [address ...]    lists exactly these, none clears the list. the first run
 //                                                           after the upgrade also grows the config to its new size
-import { readFileSync } from "node:fs";
-import {
-  address,
-  appendTransactionMessageInstructions,
-  createKeyPairSignerFromBytes,
-  createTransactionMessage,
-  getAddressDecoder,
-  getAddressEncoder,
-  getBase64EncodedWireTransaction,
-  getSignatureFromTransaction,
-  pipe,
-  setTransactionMessageFeePayerSigner,
-  setTransactionMessageLifetimeUsingBlockhash,
-  signTransactionMessageWithSigners,
-} from "@solana/kit";
+import { address, getAddressDecoder, getAddressEncoder } from "@solana/kit";
 import "./curve-devnet-id.mjs";
 import { CONFIG, CURVE, disc, readConfig, setRelayerIx } from "./curve-ring.mjs";
-import { devnetRpc, heliusKey } from "./curve-e2e.mjs";
+import { deployerSigner, devnetRpc, heliusKey, sendSigned, signedTx } from "./curve-e2e.mjs";
 
 const { KEY } = heliusKey();
 const rpc = await devnetRpc(KEY);
-const keys = (name) => new URL(`../../onchain/.keys/${name}`, import.meta.url);
-const deployer = await createKeyPairSignerFromBytes(Uint8Array.from(JSON.parse(readFileSync(keys("devnet-deployer.json"), "utf8"))));
+const deployer = await deployerSigner();
 const enc = getAddressEncoder();
 const dec = getAddressDecoder();
 
@@ -56,22 +41,6 @@ const ix = {
   ...(await setRelayerIx({ payer: deployer.address, authority: deployer.address, relayer: deployer.address })),
   data: Buffer.concat([disc("set_relayers"), count, ...want.map((a) => Buffer.from(enc.encode(a)))]),
 };
-const { value: lifetime } = await rpc.getLatestBlockhash({ commitment: "confirmed" }).send();
-const tx = await signTransactionMessageWithSigners(
-  pipe(
-    createTransactionMessage({ version: 0 }),
-    (m) => setTransactionMessageFeePayerSigner(deployer, m),
-    (m) => setTransactionMessageLifetimeUsingBlockhash(lifetime, m),
-    (m) => appendTransactionMessageInstructions([ix], m),
-  ),
-);
-const sig = getSignatureFromTransaction(tx);
-await rpc.sendTransaction(getBase64EncodedWireTransaction(tx), { encoding: "base64", preflightCommitment: "confirmed" }).send();
-for (let i = 0; ; i++) {
-  const st = (await rpc.getSignatureStatuses([sig]).send()).value[0];
-  if (st?.err) throw new Error(`${sig} failed`);
-  if (st?.confirmationStatus === "confirmed" || st?.confirmationStatus === "finalized") break;
-  if (i > 120) throw new Error(`not confirmed: ${sig}`);
-  await new Promise((r) => setTimeout(r, 500));
-}
+const { sig, err } = await sendSigned(rpc, await signedTx(rpc, deployer, [ix]));
+if (err) throw new Error(`${sig} failed`);
 console.log("sent", sig, "|", show(await listed()));

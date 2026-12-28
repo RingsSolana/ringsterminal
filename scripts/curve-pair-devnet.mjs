@@ -4,28 +4,15 @@
 // the devnet pool's price. that's what the 2.5 USDC cap is for
 //   node scripts/curve-pair-devnet.mjs --check   what's set, the pool and the accts: sends nothing
 //   node scripts/curve-pair-devnet.mjs           sets it, if anything differs
-import { readFileSync } from "node:fs";
-import {
-  appendTransactionMessageInstructions,
-  createKeyPairSignerFromBytes,
-  createTransactionMessage,
-  getBase64EncodedWireTransaction,
-  getSignatureFromTransaction,
-  pipe,
-  setTransactionMessageFeePayerSigner,
-  setTransactionMessageLifetimeUsingBlockhash,
-  signTransactionMessageWithSigners,
-} from "@solana/kit";
 import { splInterfaceWithBump } from "@heliuslabs/spr/internal";
 import "./curve-devnet-id.mjs";
 import { CONFIG, CURVE, ROUTE, openTokenAccountIx, pairAddress, readConfig, readPair, setPairIx, tokenAccount } from "./curve-ring.mjs";
 import { pairShape, pairsOn, quotePool, readPool } from "../src/lib/curve/pairs.mjs";
-import { devnetRpc, heliusKey } from "./curve-e2e.mjs";
+import { deployerSigner, devnetRpc, heliusKey, sendSigned, signedTx } from "./curve-e2e.mjs";
 
 const { KEY } = heliusKey();
 const rpc = await devnetRpc(KEY);
-const keys = (name) => new URL(`../../onchain/.keys/${name}`, import.meta.url);
-const deployer = await createKeyPairSignerFromBytes(Uint8Array.from(JSON.parse(readFileSync(keys("devnet-deployer.json"), "utf8"))));
+const deployer = await deployerSigner();
 const account = async (a) => (await rpc.getAccountInfo(a, { encoding: "base64", commitment: "confirmed" }).send()).value;
 const data = (a) => Buffer.from(a.data[0], "base64");
 
@@ -64,24 +51,8 @@ if (!ixs.length) {
   console.log("nothing to send");
   process.exit(0);
 }
-const { value: lifetime } = await rpc.getLatestBlockhash({ commitment: "confirmed" }).send();
-const tx = await signTransactionMessageWithSigners(
-  pipe(
-    createTransactionMessage({ version: 0 }),
-    (m) => setTransactionMessageFeePayerSigner(deployer, m),
-    (m) => setTransactionMessageLifetimeUsingBlockhash(lifetime, m),
-    (m) => appendTransactionMessageInstructions(ixs, m),
-  ),
-);
-const sig = getSignatureFromTransaction(tx);
-await rpc.sendTransaction(getBase64EncodedWireTransaction(tx), { encoding: "base64", preflightCommitment: "confirmed" }).send();
-for (let i = 0; ; i++) {
-  const st = (await rpc.getSignatureStatuses([sig]).send()).value[0];
-  if (st?.err) throw new Error(`${sig} failed: ${JSON.stringify(st.err)}`);
-  if (st?.confirmationStatus === "confirmed" || st?.confirmationStatus === "finalized") break;
-  if (i > 120) throw new Error(`not confirmed: ${sig}`);
-  await new Promise((r) => setTimeout(r, 500));
-}
+const { sig, err } = await sendSigned(rpc, await signedTx(rpc, deployer, ixs));
+if (err) throw new Error(`${sig} failed: ${JSON.stringify(err)}`);
 const now = readPair(data(await account(await pairAddress(pair.mint))));
 console.log("sent", sig, "| set now:", Object.fromEntries(Object.entries(now).map(([k, v]) => [k, String(v)])));
 console.log("route's acct", (await account(routeUsdc)) ? "open" : "MISSING", "| relayer's", (await account(relayerUsdc)) ? "open" : "MISSING");

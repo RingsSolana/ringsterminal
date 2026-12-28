@@ -150,5 +150,7 @@ export const sellsFor = (r: Reserves, tokens: bigint) => {
 };
 // always 4…4, F.shortAddress keeps short strings whole
 export const cutAddress = (a: string) => `${a.slice(0, 4)}…${a.slice(-4)}`;
+// the pages' copy buttons. a browser that won't let us write the clipboard just doesnt copy
+export const copyText = (v: string) => void navigator.clipboard?.writeText(v).catch(() => {});
 // PayTerms.every, in minutes
 export const everyText = (minutes: number) => (minutes === 60 ? "hour" : `${minutes} minutes`);

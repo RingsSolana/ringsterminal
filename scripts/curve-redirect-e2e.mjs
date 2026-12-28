@@ -9,9 +9,7 @@
 //   then: node scripts/curve-redirect-e2e.mjs [origin] [stand-ins]   (defaults http://127.0.0.1:3101 and :3131)
 //   ~15 min, ~0.08 devnet SOL
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
 import {
-  createKeyPairSignerFromBytes,
   createKeyPairSignerFromPrivateKeyBytes,
   generateKeyPairSigner,
   signBytes,
@@ -20,18 +18,16 @@ import {
 import { SOL_MINT } from "@heliuslabs/spr";
 import "./curve-devnet-id.mjs";
 import {
-  CREATOR, CURVE, KEY_MESSAGE, RingWallet, closeCurveIx, createCost, createIx, curveAccounts, rewardsEvent, tradingAt,
+  CREATOR, CURVE, KEY_MESSAGE, RingWallet, closeCurveIx, createCost, createIx, curveAccounts, feeFor, rewardsEvent, tradingAt,
 } from "./curve-ring.mjs";
 import { fund } from "./curve-fund.mjs";
-import { historyOf, keyRelayer, relayKit, serviceClient, serviceConfig, transfer } from "./curve-e2e.mjs";
+import { png, short, sleep, sol } from "./curve-bits.mjs";
+import { deployerSigner, historyOf, keyRelayer, notRefused, onCrash, relayKit, serviceClient, serviceConfig, settled, transfer } from "./curve-e2e.mjs";
 
 const ORIGIN = process.argv[2] ?? "http://127.0.0.1:3101";
 const STAND = process.argv[3] ?? "http://127.0.0.1:3131";
 const KEY_SEND = 10_000n;
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
-const sol = (l) => (Number(l) / 1e9).toFixed(9);
-const short = (a) => `${String(a).slice(0, 4)}…${String(a).slice(-4)}`;
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const fail = (what) => {
   console.error("FAILED:", what);
   process.exitCode = 1;
@@ -42,14 +38,7 @@ const check = (label, ok, ...more) => {
 };
 // on a crash: SOL back to the deployer and the coins closed (a failed sweep gets logged, unlike the other suites)
 let sweep = async () => {};
-for (const ev of ["uncaughtException", "unhandledRejection"]) {
-  process.on(ev, async (e) => {
-    console.error(e?.stack ?? e);
-    if (e?.body) console.error(JSON.stringify(e.body).slice(0, 1500));
-    await sweep().catch((x) => console.error("sweep:", x?.message ?? x));
-    process.exit(1);
-  });
-}
+onCrash(() => sweep().catch((x) => console.error("sweep:", x?.message ?? x)));
 
 const jar = new Map();
 const keep = (res) => {
@@ -78,28 +67,24 @@ check("the service sends shares to wallets, GitHub and X accounts", ["wallet", "
 if (!kinds.kinds?.length) throw new Error("the fee redirect is off on this service");
 const client = await serviceClient(ORIGIN);
 const rpc = client.solanaRpc;
-const { relay, send, submit, curveOf } = relayKit(rpc, api);
+const { relay, send, submit, curveOf, clock } = relayKit(rpc, api);
 // relay or throw, the reply rides along as e.body
-async function must(ix, extra) {
-  const r = await relay(ix, extra);
-  if (r.status !== 200) throw Object.assign(new Error(`relay refused: ${r.status} ${r.error} ${r.code ?? ""}`), { body: r });
-  return r;
+async function mustRelay(ix, extra) {
+  return notRefused(await relay(ix, extra));
 }
-const deployer = await createKeyPairSignerFromBytes(
-  Uint8Array.from(JSON.parse(readFileSync(new URL("../../onchain/.keys/devnet-deployer.json", import.meta.url), "utf8"))),
-);
+const deployer = await deployerSigner();
 const balance = async (a) => BigInt((await rpc.getBalance(a, { commitment: "confirmed" }).send()).value);
 const start = await balance(deployer.address);
 log("service at", ORIGIN, "| relayer", short(relayer), "| deployer has", sol(start), "SOL");
 
-const clock = async () => Number(await rpc.getBlockTime(await rpc.getSlot({ commitment: "confirmed" }).send()).send());
 // who's lamport change in tx sig, null if who isn't in it
 async function netOf(sig, who) {
   const tx = await rpc.getTransaction(sig, { encoding: "json", maxSupportedTransactionVersion: 1, commitment: "confirmed" }).send();
   const i = tx.transaction.message.accountKeys.indexOf(who);
   return i < 0 ? null : BigInt(tx.meta.postBalances[i]) - BigInt(tx.meta.preBalances[i]);
 }
-const settled = async (make) => {
+// the kit's settled() for a buy or sell: a plan made on a curve read too early gets made again too
+const settledOrStale = async (make) => {
   for (let i = 0; ; i++) {
     try {
       return await make();
@@ -133,7 +118,7 @@ const signature = await signBytes(carol.keyPair.privateKey, new TextEncoder().en
 const C = await RingWallet.fromSignature(client, signature);
 C.proofFee = BigInt(cfg.proofFee);
 await C.scan(await served());
-await fund(C, { wallet: carol.address, amount: 600_000_000n, relayer, deposit: async (tx) => submit(await signTransaction([carol.keyPair], tx)), relay: must });
+await fund(C, { wallet: carol.address, amount: 600_000_000n, relayer, deposit: async (tx) => submit(await signTransaction([carol.keyPair], tx)), relay: mustRelay });
 const coins = [];
 sweep = async () => {
   for (const x of coins) {
@@ -151,7 +136,6 @@ sweep = async () => {
 log("carol entered 0.6 SOL | ring SOL", sol(C.balance(SOL_MINT)));
 
 // ---- two coins, made with the claim keys the service hands out for them
-const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
 const rent0 = BigInt(await rpc.getMinimumBalanceForRentExemption(0n).send());
 async function makeCoin(name, symbol, to) {
   const seed = randomBytes(32);
@@ -166,7 +150,7 @@ async function makeCoin(name, symbol, to) {
   const c = await curveAccounts(mint);
   const cost = (await createCost(client)) + rent0;
   const pay = await settled(() => C.withdrawal({ asset: SOL_MINT, amount: cost, to: c.solVault, payer: relayer, trade: { side: "create", mint, creator: true, key: asked.key } }));
-  const r = await must(await createIx(c, relayer, pay, { name, symbol, uri: meta.uri, opening: null, rewards: "creator" }), { mintSeed: seed.toString("base64") });
+  const r = await mustRelay(await createIx(c, relayer, pay, { name, symbol, uri: meta.uri, opening: null, rewards: "creator" }), { mintSeed: seed.toString("base64") });
   C.settle(pay.spends, pay.rest);
   await C.refreshAssets();
   const x = { mint, c, r, key: asked.key, to: asked.to, own: C.signKey(C.payKey("creator", pay.spends)), ownId: C.payKey("creator", pay.spends) };
@@ -194,7 +178,7 @@ const findRow = async (mint) => {
   }
 };
 const rowW = await findRow(W.mint), rowG = await findRow(G.mint);
-check("the board names the wallet", rowW?.redirect?.kind === "wallet" && rowW.redirect.id === dave.address && rowW.feeBps === 150, JSON.stringify(rowW?.redirect));
+check("the board names the wallet", rowW?.redirect?.kind === "wallet" && rowW.redirect.id === dave.address && rowW.feeBps === feeFor("creator"), JSON.stringify(rowW?.redirect));
 check("the board names the GitHub account", rowG?.redirect?.kind === "github" && rowG.redirect.id === "583231" && rowG.redirect.name === "octocat", JSON.stringify(rowG?.redirect));
 const pictured = rowG?.redirect?.avatar ?? "";
 const picture = pictured ? await fetch(ORIGIN + pictured) : null;
@@ -203,13 +187,13 @@ check("a wallet has none, and an account no coin pays isn't found", rowW?.redire
 
 // ---- trades: 0.7% of each goes into the share
 async function buy(x, amount) {
-  const pieces = await settled(async () => C.buyInPieces({ c: x.c, curve: tradingAt(await curveOf(x.c), (await clock()) - 2), amount, relayer }));
-  return Promise.all(pieces.map(async (p) => C.bought(p, (await must(p.ix)).logs, x.mint)));
+  const pieces = await settledOrStale(async () => C.buyInPieces({ c: x.c, curve: tradingAt(await curveOf(x.c), (await clock()) - 2), amount, relayer }));
+  return Promise.all(pieces.map(async (p) => C.bought(p, (await mustRelay(p.ix)).logs, x.mint)));
 }
 async function sell(x, amount) {
-  const pieces = await settled(async () => C.sellInPieces({ c: x.c, curve: tradingAt(await curveOf(x.c), (await clock()) - 2), amount, relayer }));
+  const pieces = await settledOrStale(async () => C.sellInPieces({ c: x.c, curve: tradingAt(await curveOf(x.c), (await clock()) - 2), amount, relayer }));
   const evs = [];
-  for (const p of pieces) evs.push(C.sold(p, (await must(p.ix)).logs));
+  for (const p of pieces) evs.push(C.sold(p, (await mustRelay(p.ix)).logs));
   return evs;
 }
 for (const x of [W, G]) {

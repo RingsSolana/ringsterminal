@@ -6,41 +6,28 @@
 //   the test site on 3101 first, then
 //   node scripts/curve-extra-fee-e2e.mjs   [origin, default http://127.0.0.1:3101]   ~0.04 devnet SOL
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
 import {
-  AccountRole,
-  createKeyPairSignerFromBytes,
   createKeyPairSignerFromPrivateKeyBytes,
   generateKeyPairSigner,
-  getBase64EncodedWireTransaction,
-  getSignatureFromTransaction,
   signBytes,
   signTransaction,
 } from "@solana/kit";
-import { SOL_MINT, createSprClient } from "@heliuslabs/spr";
-import { SignedTeePolicy } from "@heliuslabs/spr/client";
-import { compileUnsignedTransaction } from "@heliuslabs/spr/internal";
+import { SOL_MINT } from "@heliuslabs/spr";
 import "./curve-devnet-id.mjs";
 import {
-  CREATOR, CURVE, FEE_BPS, FLOOR, KEY_MESSAGE, RingWallet, SYSTEM, closeCurveIx, closedEvent, createAndBuyIx, createCost, createIx, curveAccounts, feeFor, readCurve,
-  rewardsPart, ringFetch, tradingAt, u64,
+  CREATOR, CURVE, FEE_BPS, FLOOR, KEY_MESSAGE, RingWallet, closeCurveIx, closedEvent, createAndBuyIx, createCost, createIx, curveAccounts, feeFor, readCurve,
+  rewardsPart, tradingAt,
 } from "./curve-ring.mjs";
 import { fund } from "./curve-fund.mjs";
+import { must, short, sleep, sol, sum } from "./curve-bits.mjs";
+import { boardRow, confirmedRelay, deployerSigner, historyOf, notRefused, onCrash, payerNet, relayKit, serviceApi, serviceClient, transfer } from "./curve-e2e.mjs";
 
 const ORIGIN = process.argv[2] ?? "http://127.0.0.1:3101";
-const CU = 400_000;
 const ENTRY = 150_000_000n;
 const BUY = 20_000_000n;
 const FIRST = 10_000_000n;
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
-const sol = (l) => (Number(l) / 1e9).toFixed(9);
-const short = (a) => `${String(a).slice(0, 4)}…${String(a).slice(-4)}`;
-const sum = (xs) => xs.reduce((s, x) => s + x, 0n);
-const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 let failed = false;
-const must = (ok, what) => {
-  if (!ok) throw new Error(`failed: ${what}`);
-};
 const check = (ok, what) => {
   if (!ok) {
     failed = true;
@@ -49,45 +36,18 @@ const check = (ok, what) => {
 };
 // on a failure the member's SOL goes back to the deployer
 let sweep = async () => {};
-for (const ev of ["uncaughtException", "unhandledRejection"]) {
-  process.on(ev, async (e) => {
-    console.error(e?.stack ?? e);
-    if (e?.body) console.error(JSON.stringify(e.body).slice(0, 1500));
-    await sweep().catch(() => {});
-    process.exit(1);
-  });
-}
+onCrash(() => sweep());
 
-const api = async (path, body) => {
-  const r = await fetch(`${ORIGIN}${path}`, body === undefined ? {} : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-  const type = r.headers.get("content-type") ?? "";
-  return { status: r.status, type, ...(type.includes("json") ? await r.json() : {}) };
-};
-const wire = (ix) => ({ data: Buffer.from(ix.data).toString("base64"), accounts: ix.accounts.map((a) => ({ address: a.address, role: a.role })) });
+const api = serviceApi(ORIGIN);
 let lastSlot = 0;
-const relay = (ix, extra = {}) => api("/api/curve/relay", { ix: wire(ix), ...extra });
 const relayed = [];
 /** Relayed, then waited for at "confirmed": devnet can answer "processed" from a fork that loses. */
 async function sent(ix, extra) {
-  const r = await relay(ix, extra);
-  if (r.status !== 200) throw Object.assign(new Error(`relay refused: ${r.status} ${r.error} ${r.code ?? ""}`), { body: r });
+  const r = notRefused(await relay(ix, extra));
   relayed.push(r.sig);
-  for (let i = 0; i < 150; i++) {
-    const st = (await rpc.getSignatureStatuses([r.sig]).send()).value[0];
-    if (st?.confirmationStatus === "confirmed" || st?.confirmationStatus === "finalized") {
-      if (st.err) throw Object.assign(new Error(`${r.sig} failed once confirmed`), { body: r });
-      let tx = null;
-      for (let j = 0; !tx && j < 30; j++) {
-        if (j) await pause(300);
-        tx = await rpc.getTransaction(r.sig, { encoding: "json", maxSupportedTransactionVersion: 1, commitment: "confirmed" }).send();
-      }
-      if (!tx) throw new Error(`no confirmed transaction for ${r.sig}`);
-      lastSlot = Math.max(lastSlot, Number(st.slot));
-      return { ...r, slot: Number(st.slot), logs: tx.meta.logMessages, tx };
-    }
-    await pause(400);
-  }
-  throw new Error(`not confirmed: ${r.sig}`);
+  const got = await confirmedRelay(rpc, r);
+  lastSlot = Math.max(lastSlot, got.slot);
+  return got;
 }
 const refused = async (label, r, want) => {
   const hit = r.status >= 400 && (r.error === want || r.code === want);
@@ -100,43 +60,14 @@ const cfg = await api("/api/curve/config");
 must(cfg.status === 200, `/api/curve/config: ${cfg.status} ${cfg.error}`);
 must(cfg.curve === CURVE, `the service runs on ${cfg.curve}, this script on ${CURVE}`);
 const relayer = cfg.relayer;
-const client = await createSprClient({
-  solanaRpcUrl: `${ORIGIN}/api/helius/rpc`,
-  indexerUrl: `${ORIGIN}/api/helius/spr`,
-  proverUrl: `${ORIGIN}/api/helius/spr`,
-  proofDataSource: "prover",
-  proverTee: SignedTeePolicy.forNetwork("devnet"),
-  fetch: ringFetch(),
-});
+const client = await serviceClient(ORIGIN);
 const rpc = client.solanaRpc;
-const deployer = await createKeyPairSignerFromBytes(Uint8Array.from(JSON.parse(readFileSync(new URL("../../onchain/.keys/devnet-deployer.json", import.meta.url), "utf8"))));
+const { relay, send, submit, clock } = relayKit(rpc, api);
+const deployer = await deployerSigner();
 const balance = async (a) => BigInt((await rpc.getBalance(a, { commitment: "confirmed" }).send()).value);
 const start = await balance(deployer.address);
 log("service at", ORIGIN, "| program", short(CURVE), "| relayer", short(relayer), "| proof fee", cfg.proofFee, "| deployer has", sol(start), "SOL");
 
-async function send(instructions, signers) {
-  const lifetime = (await rpc.getLatestBlockhash().send()).value;
-  const tx = compileUnsignedTransaction({ feePayer: signers[0].address, lifetime, instructions, setupInstructions: [], computeUnitLimit: CU });
-  return submit(await signTransaction(signers.map((s) => s.keyPair), tx));
-}
-async function submit(signed) {
-  const sig = getSignatureFromTransaction(signed);
-  await rpc.sendTransaction(getBase64EncodedWireTransaction(signed), { encoding: "base64", skipPreflight: false }).send();
-  for (let i = 0; i < 120; i++) {
-    const st = (await rpc.getSignatureStatuses([sig]).send()).value[0];
-    if (st?.confirmationStatus === "confirmed" || st?.confirmationStatus === "finalized") {
-      if (st.err) throw new Error(`${sig} failed: ${JSON.stringify(st.err)}`);
-      return { sig, slot: st.slot };
-    }
-    await pause(500);
-  }
-  throw new Error(`not confirmed: ${sig}`);
-}
-const transfer = (from, to, amount) => ({
-  programAddress: SYSTEM,
-  accounts: [{ address: from.address, role: AccountRole.WRITABLE_SIGNER }, { address: to, role: AccountRole.WRITABLE }],
-  data: Buffer.concat([Buffer.from([2, 0, 0, 0]), u64(amount)]),
-});
 /** The curve account, confirmed, from the last relayed transaction's block on. */
 async function curveNow(c) {
   for (let tries = 0; ; tries++) {
@@ -145,29 +76,12 @@ async function curveNow(c) {
       return readCurve(Buffer.from(value.data[0], "base64"));
     } catch (e) {
       if (tries >= 60) throw e;
-      await pause(250);
+      await sleep(250);
     }
   }
 }
-const clock = async () => Number(await rpc.getBlockTime(await rpc.getSlot({ commitment: "confirmed" }).send()).send());
-async function rowWhen(mint, ok) {
-  let row;
-  for (let i = 0; i < 40; i++) {
-    if (i) await pause(1_000);
-    row = (await api("/api/curve/coins")).coins?.find((x) => x.mint === mint);
-    if (row && ok(row)) return row;
-  }
-  return row;
-}
-const served = async () => {
-  const records = [];
-  for (let from = 0; ; ) {
-    const page = await api(`/api/curve/history?from=${from}`);
-    records.push(...page.records);
-    if (page.next >= page.total) return records;
-    from = page.next;
-  }
-};
+const rowWhen = boardRow(api);
+const served = historyOf(api);
 /** A coin's details saved, its accounts, the seed of its mint. */
 async function newCoin(name, symbol) {
   const seed = randomBytes(32);
@@ -293,18 +207,14 @@ for (const x of out) {
   await sent(x.ix);
   C.exited(x);
 }
-let net = 0n;
-for (const sig of relayed) {
-  const t = await rpc.getTransaction(sig, { encoding: "json", maxSupportedTransactionVersion: 1, commitment: "confirmed" }).send();
-  net += BigInt(t.meta.postBalances[0]) - BigInt(t.meta.preBalances[0]);
-}
+const net = await payerNet(rpc, relayed);
 await sweepPublic();
 for (const coin of [A, B, D]) {
   const shut = await send([await closeCurveIx({ authority: deployer.address, mint: coin.mint, to: deployer.address })], [deployer]);
   const closed = closedEvent((await rpc.getTransaction(shut.sig, { encoding: "json", maxSupportedTransactionVersion: 1, commitment: "confirmed" }).send())?.meta?.logMessages ?? []);
   let onBoard = true;
   for (let i = 0; i < 30 && onBoard; i++) {
-    if (i) await pause(1_000);
+    if (i) await sleep(1_000);
     onBoard = (await api("/api/curve/coins")).coins.some((x) => x.mint === coin.mint);
   }
   log("closed", short(coin.mint), "| its accounts paid", sol(closed?.sol ?? 0n), "SOL | on the board:", onBoard);

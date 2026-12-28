@@ -43,6 +43,7 @@ function roundMs() {
 export const redirectsOn = () => curveOn() && !!process.env.RINGS_CURVE_REDIRECT_KEY?.trim();
 // for the pages: a wallet's minimum, the round in minutes, and an account's minimum claim
 export const redirectTerms = () => ({ min: String(payMin()), every: roundMs() / 60_000, claimMin: String(CLAIM_MIN) });
+export type PayTerms = ReturnType<typeof redirectTerms>;
 function off(): never {
   throw new ApiError(404, "Sending a coin's rewards to someone else isn't open here yet.");
 }
@@ -64,7 +65,7 @@ const slots = globalThis as {
 };
 
 // our ring for these claims, every key in it comes from the secret alone
-function wallet(): Promise<Wallet> {
+function redirectRing(): Promise<Wallet> {
   if (!redirectsOn()) off();
   slots.__ringsCurveRedirect ??= (async () => {
     const hex = readFileSync(resolve(/* turbopackIgnore: true */ process.env.RINGS_CURVE_REDIRECT_KEY!.trim()), "utf8").trim();
@@ -84,7 +85,7 @@ function wallet(): Promise<Wallet> {
 const claimId = (mint: string, to: Pick<Redirect, "kind" | "id">) => `redirect:${mint}:${to.kind}:${to.id}`;
 // claim rows keep the payee as owner = "kind:id"
 const ownerTo = (owner: string) => ({ kind: owner.slice(0, owner.indexOf(":")) as Redirect["kind"], id: owner.slice(owner.indexOf(":") + 1) });
-const keyFor = async (mint: string, to: Pick<Redirect, "kind" | "id">) => (await wallet()).signKey(claimId(mint, to)).address;
+const keyFor = async (mint: string, to: Pick<Redirect, "kind" | "id">) => (await redirectRing()).signKey(claimId(mint, to)).address;
 
 // ------------------------------------------------------------------ tables ----
 
@@ -249,9 +250,9 @@ function dropRedirectCache() {
   seen.at = 0;
 }
 
-type Payout = { at: string; amount: string; wallet: string; sig: string | null; state: "sending" | "sent" };
+export type Payout = { at: string; amount: string; wallet: string; sig: string | null; state: "sending" | "sent" };
 const payoutOf = (r: Row): Payout => ({
-  at: new Date(r.done_at ?? r.at).toISOString(),
+  at: (r.done_at ?? r.at).toISOString(),
   amount: String(r.paid ?? r.claimed ?? "0"),
   wallet: r.wallet,
   sig: r.pay_sig,
@@ -401,7 +402,7 @@ function runQueue(): Promise<void> {
       await redirectTables();
       const rows = await query<Row>("select * from curve_redirect_claims where state <> 'paid' and not parked order by id");
       if (!rows.length) return;
-      const [w, live] = await Promise.all([wallet(), liveRedirects()]);
+      const [w, live] = await Promise.all([redirectRing(), liveRedirects()]);
       const creators = new Map([...live.values()].map((r) => [r.mint, { mint: r.mint as Address, key: r.key as Address, id: claimId(r.mint, r) }]));
       // a claim that's under way gets finished even if its coin doesn't pay anyone anymore
       for (const row of rows) {
@@ -444,11 +445,11 @@ const noteOf = (w: Wallet, cr: ring.RingCreator, index: number) => w.utxos.find(
 // can a send valid up to block height `until` still land? yes while the finalized height hasn't passed it. without
 // a height: the first 3 minutes
 async function mayLand(until: string | null, sentAt: Date) {
-  if (until === null) return Date.now() - new Date(sentAt).getTime() < 180_000;
+  if (until === null) return Date.now() - sentAt.getTime() < 180_000;
   const s = await curveService();
   return BigInt(await s.rpc.getBlockHeight({ commitment: "finalized" }).send()) <= BigInt(until);
 }
-const tooSoon = (tries: number, sentAt: Date) => Date.now() - new Date(sentAt).getTime() < pauseAfter(tries);
+const tooSoon = (tries: number, sentAt: Date) => Date.now() - sentAt.getTime() < pauseAfter(tries);
 function alertIfStuck(row: Row, tries: number) {
   if (tries === STUCK) void tell(`Rings Curve: a fee redirect payout of coin ${row.mint} has been sent ${tries} times without going through (${row.error ?? "no answer"}). It goes on trying, an hour apart at most.`).catch(() => {});
 }
@@ -568,7 +569,7 @@ async function advancePayout(w: Wallet, live: Map<string, Live>, row: Row) {
       if (typeof x.sig === "string" && typeof x.until === "number") await query("update curve_redirect_claims set pay_sig = $2, pay_until = $3 where id = $1", [row.id, x.sig, String(x.until)]);
       throw e;
     }
-    w.exited({ pay } as Parameters<Wallet["exited"]>[0]);
+    w.exited({ pay });
     await query("update curve_redirect_claims set state = 'paid', pay_sig = $2, pay_until = $3, error = null, done_at = now() where id = $1 and state = 'paying'", [row.id, l.sig, String(l.until)]);
   }
 }

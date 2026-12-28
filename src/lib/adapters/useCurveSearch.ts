@@ -6,7 +6,7 @@ import { coinHref } from "@/lib/curve/links";
 import { forgetRecentCoins, recentCoins } from "@/lib/curve/openCoins";
 import { useQuickBuy } from "@/lib/curve/quickBuy";
 import { useRingProps } from "@/lib/curve/useRing";
-import { listState, useCurveCoins, worthOf, type ApiCoin } from "./shared";
+import { copyText, listState, useCurveCoins, worthOf, type ApiCoin } from "./shared";
 import { columnOf, deskRow, earnsPicked } from "./useCurveBoard";
 
 type Stage = "new" | "half" | "pool";
@@ -110,7 +110,7 @@ export function useCurveSearch(open: boolean, onClose: () => void) {
       quick,
       onQuickBuy: (m: string) => void buy(m, coins?.find((c) => c.mint === m)?.symbol),
       ringHref: "/ring",
-      onCopy: (v: string) => void navigator.clipboard?.writeText(v).catch(() => {}),
+      onCopy: copyText,
       onPick: onClose,
     };
   }, [open, coins, rate, skew, failed, reload, ask, recent, quickBuy, quick, onQuickBuyAmount, buy, onClose]);

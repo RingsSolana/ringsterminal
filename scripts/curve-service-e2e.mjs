@@ -8,10 +8,8 @@
 //   with the devnet site up on 3101 (RINGS_CURVE=1 in .env.devnet.local):
 //   node scripts/curve-service-e2e.mjs   [origin, default http://127.0.0.1:3101]   ~0.03 devnet SOL
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
 import {
   AccountRole,
-  createKeyPairSignerFromBytes,
   createKeyPairSignerFromPrivateKeyBytes,
   generateKeyPairSigner,
   getBase64EncodedWireTransaction,
@@ -19,36 +17,28 @@ import {
   signTransaction,
 } from "@solana/kit";
 import { SOL_MINT, ShieldedKeypair, buildDepositTransaction } from "@heliuslabs/spr";
-import { compileUnsignedTransaction } from "@heliuslabs/spr/internal";
 import "./curve-devnet-id.mjs";
 import {
-  FEE_BPS, KEY_MESSAGE, OWNER, RING_DEPOSIT, RING_TRANSACT, RingWallet, SPENDS, bondedEvent, buyIx, closeCurveIx, closedEvent, createAndBuyIx, createCost, createIx, createdEvent, curveAccounts, disc, exitIx,
+  FEE_BPS, KEY_MESSAGE, OWNER, RING_DEPOSIT, RING_TRANSACT, RingWallet, SPENDS, bondedEvent, buyIx, closeCurveIx, closedEvent, compileTx, createAndBuyIx, createCost, createIx, createdEvent, curveAccounts, disc, exitIx,
   exitVault, feeFor, mainPoolSol, openingFee, readRingDeposit, readRingTransfer, relayCost, rewardsPart, sellIx, tradeEvent, tradingAt, u64, vec,
 } from "./curve-ring.mjs";
 import { fund } from "./curve-fund.mjs";
 import { olderWallet } from "./curve-older-notes.mjs";
-import { historyOf, onCrash, relayKit, serviceApi, serviceClient, serviceConfig, settled, transfer } from "./curve-e2e.mjs";
+import { cut, emptied, noteKey, png, secs, short, sol, sum } from "./curve-bits.mjs";
+import { deployerSigner, historyOf, notRefused, onCrash, payerNet, relayKit, serviceApi, serviceClient, serviceConfig, settled, transfer } from "./curve-e2e.mjs";
 
 const ORIGIN = process.argv[2] ?? "http://127.0.0.1:3101";
 const SOL = 1_000_000_000n;
 const CU = 400_000;
 const log = (...a) => console.log(...a);
-const sol = (l) => (Number(l) / 1e9).toFixed(9);
-const short = (a) => `${String(a).slice(0, 4)}…${String(a).slice(-4)}`;
-const sum = (xs) => xs.reduce((s, x) => s + x, 0n);
-const secs = (t) => ((Date.now() - t) / 1000).toFixed(1);
-// a sell of everything empties its notes; a smaller piece leaves change and gets cut to 3 significant figures (sellPlan)
-const emptied = (p) => p.pay.rest.amount === 0n;
-const cut = (p) => p.pay.rest.amount > 0n && String(p.tokens).replace(/0+$/, "").length <= 3;
 // on a crash: her public SOL back to the deployer (the ring balance stays behind till the bond part widens this)
 let sweep = async () => {};
 onCrash(() => sweep());
 
 const api = serviceApi(ORIGIN);
 const relayed = [];
-async function must(ix, extra) {
-  const r = await relay(ix, extra);
-  if (r.status !== 200) throw Object.assign(new Error(`relay refused: ${r.status} ${r.error} ${r.code ?? ""}`), { body: r });
+async function mustRelay(ix, extra) {
+  const r = notRefused(await relay(ix, extra));
   relayed.push(r.sig);
   return r;
 }
@@ -62,7 +52,7 @@ async function relayPieces(pieces) {
       out[i] = r;
     }
   }
-  for (const [i, r] of first.entries()) if (r.status !== 200) out[i] = await must(pieces[i].ix);
+  for (const [i, r] of first.entries()) if (r.status !== 200) out[i] = await mustRelay(pieces[i].ix);
   return { results: out, again: first.filter((r) => r.status !== 200).length };
 }
 
@@ -70,10 +60,8 @@ const cfg = await serviceConfig(api);
 const relayer = cfg.relayer;
 const client = await serviceClient(ORIGIN);
 const rpc = client.solanaRpc;
-const { relay, send, submit, curveOf } = relayKit(rpc, api);
-const deployer = await createKeyPairSignerFromBytes(
-  Uint8Array.from(JSON.parse(readFileSync(new URL("../../onchain/.keys/devnet-deployer.json", import.meta.url), "utf8"))),
-);
+const { relay, send, submit, curveOf, clock } = relayKit(rpc, api);
+const deployer = await deployerSigner();
 const balance = async (a) => BigInt((await rpc.getBalance(a, { commitment: "confirmed" }).send()).value);
 const start = await balance(deployer.address);
 log("service at", ORIGIN, "| relayer", short(relayer), "= deployer:", relayer === deployer.address, "| tree as the config says:", String(client.tree) === cfg.tree,
@@ -83,7 +71,7 @@ if (cfg.proofFee === undefined) throw new Error("/api/curve/config names no proo
 // logs of ix run the way the relayer would send it, sig not checked
 async function simulate(ix) {
   const lifetime = (await rpc.getLatestBlockhash().send()).value;
-  const tx = compileUnsignedTransaction({ feePayer: relayer, lifetime, instructions: [ix], setupInstructions: [], computeUnitLimit: CU });
+  const tx = compileTx({ feePayer: relayer, lifetime, instructions: [ix], cu: CU });
   return (await rpc.simulateTransaction(getBase64EncodedWireTransaction(tx), { encoding: "base64", sigVerify: false, commitment: "confirmed" }).send()).value.logs ?? [];
 }
 // a landed trade's logs at "confirmed": in a later block than first heard, whatever its time or turn decides can
@@ -96,7 +84,7 @@ async function confirmedLogs({ sig, logs }) {
   }
   return logs;
 }
-const refused = async (label, r, want) => {
+const refused = (label, r, want) => {
   const hit = r.status >= 400 && (r.error === want || r.code === want);
   log(`refused ${label}: ${hit ? want : `NOT AS EXPECTED: ${r.status} ${r.error} ${r.code ?? ""}`}`);
   if (!hit) process.exitCode = 1;
@@ -122,7 +110,7 @@ D.proofFee = C.proofFee;
 await D.scan(opened);
 // three entries w/ older-style notes, each owned by a seperate key (curve-older-notes.mjs), then one made the normal way
 const enter = (w, amount) =>
-  fund(w, { wallet: carol.address, amount, relayer, deposit: async (tx) => submit(await signTransaction([carol.keyPair], tx)), relay: must });
+  fund(w, { wallet: carol.address, amount, relayer, deposit: async (tx) => submit(await signTransaction([carol.keyPair], tx)), relay: mustRelay });
 const older = olderWallet(C);
 for (const amount of [26_000_000n, 8_000_000n, 4_000_000n]) await enter(older, amount);
 for (const u of older.utxos) C.add(u);
@@ -133,18 +121,17 @@ log("carol entered 0.026 + 0.008 + 0.004 + 0.012 SOL from her wallet (its deposi
 // ---- a coin: details saved first (the address goes on chain), then made through the relay, paid from the ring
 const seed = randomBytes(32);
 const mint = (await createKeyPairSignerFromPrivateKeyBytes(seed)).address;
-const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
 const meta = await api("/api/curve/meta", {
   mint, name: "Relay Test", symbol: "RLY", description: "Made through the curve's relay on devnet.", website: "https://rings.run",
   image: { type: "png", data: png.toString("base64") },
 });
 if (meta.status !== 200) throw new Error(`meta: ${meta.status} ${meta.error}`);
-await refused("details saved twice", await api("/api/curve/meta", { mint, name: "Swap", symbol: "SWP" }), "This coin's details are already saved.");
+refused("details saved twice", await api("/api/curve/meta", { mint, name: "Swap", symbol: "SWP" }), "This coin's details are already saved.");
 const c = await curveAccounts(mint);
 const rent0 = BigInt(await rpc.getMinimumBalanceForRentExemption(0n).send());
 const cost = (await createCost(client)) + rent0;
 let pay = await C.withdrawal({ asset: SOL_MINT, amount: rent0 + 1_000n, to: c.solVault, payer: relayer });
-await refused("a creation that leaves the relayer paying", await relay(await createIx(c, relayer, pay, { name: "Cheap", symbol: "CHP", uri: meta.uri }), { mintSeed: seed.toString("base64") }),
+refused("a creation that leaves the relayer paying", await relay(await createIx(c, relayer, pay, { name: "Cheap", symbol: "CHP", uri: meta.uri }), { mintSeed: seed.toString("base64") }),
   "The payment doesn't cover the creation.");
 pay = await C.withdrawal({ asset: SOL_MINT, amount: cost, to: c.solVault, payer: relayer });
 // a floor coin: buys start at 90% and are down to its own 1.5% in 40 s, the extra above Rings' 0.8% goes to its floor
@@ -153,12 +140,12 @@ const OWN = feeFor("floor");
 const mintSeed = seed.toString("base64");
 const coinWith = (o, rewards = "floor") => createIx(c, relayer, pay, { name: "Relay Test", symbol: "RLY", uri: meta.uri, opening: o, rewards });
 const creation = await coinWith(opening);
-await refused("an opening fee of 100%", await relay(await coinWith({ feeBps: 10_000, seconds: 40 }), { mintSeed }), "BadOpening");
-await refused("an opening fee for over a day", await relay(await coinWith({ feeBps: 9_000, seconds: 86_401 }), { mintSeed }), "BadOpening");
-await refused("an opening fee on a coin with no fee mode", await relay(await coinWith(opening, null), { mintSeed }), "OpeningNeedsPayee");
-await refused("a creation with more after its opening fee", await relay({ ...creation, data: Buffer.concat([creation.data, Buffer.from([0])]) }, { mintSeed }), "No payment in the instruction.");
+refused("an opening fee of 100%", await relay(await coinWith({ feeBps: 10_000, seconds: 40 }), { mintSeed }), "BadOpening");
+refused("an opening fee for over a day", await relay(await coinWith({ feeBps: 9_000, seconds: 86_401 }), { mintSeed }), "BadOpening");
+refused("an opening fee on a coin with no fee mode", await relay(await coinWith(opening, null), { mintSeed }), "OpeningNeedsPayee");
+refused("a creation with more after its opening fee", await relay({ ...creation, data: Buffer.concat([creation.data, Buffer.from([0])]) }, { mintSeed }), "No payment in the instruction.");
 let t0 = Date.now();
-let r = await must(creation, { mintSeed });
+let r = await mustRelay(creation, { mintSeed });
 C.settle(pay.spends, pay.rest);
 await C.refreshAssets();
 const board = await api("/api/curve/coins");
@@ -172,11 +159,10 @@ log("coin made through the relay in", secs(t0), "s:", short(mint), "| on the boa
 
 // ---- two buys while the opening fee falls; the rest of the suite runs once it's down to the coin's own fee
 const madeAt = Number(createdEvent(r.logs).time);
-const clock = async () => Number(await rpc.getBlockTime(await rpc.getSlot({ commitment: "confirmed" }).send()).send());
 for (const at of [0, 15]) {
   while ((await clock()) < madeAt + at) await new Promise((done) => setTimeout(done, 400));
   const [p] = await C.buyInPieces({ c, curve: tradingAt(await curveOf(c), (await clock()) - 2), amount: 2_000_000n, relayer });
-  const logs = await confirmedLogs(await must(p.ix));
+  const logs = await confirmedLogs(await mustRelay(p.ix));
   C.bought(p, logs, mint);
   const ev = tradeEvent(logs);
   const into = Number(ev.time) - madeAt, feeBps = openingFee(opening, into, OWN);
@@ -209,12 +195,12 @@ await enter(C, 25_000_000n);
 const firstPay = (amount) =>
   settled(() => C.withdrawal({ asset: SOL_MINT, amount, to: c2.solVault, payer: relayer, trade: { side: "create-buy", mint: mint2, relayFee: FIRST } }));
 pay = await firstPay(cost + FIRST - 1n);
-await refused("a first buy its payment doesn't cover", await relay(await createAndBuyIx(c2, relayer, client.tree, pay, fields2), { mintSeed: mintSeed2 }), "The payment doesn't cover the creation.");
+refused("a first buy its payment doesn't cover", await relay(await createAndBuyIx(c2, relayer, client.tree, pay, fields2), { mintSeed: mintSeed2 }), "The payment doesn't cover the creation.");
 pay = await firstPay(cost + FIRST);
 // simulated first: a program w/o the check would pay the tokens out elsewhere and spend pay
 const elsewhere = await createAndBuyIx(c2, relayer, client.tree, pay, { ...fields2, to: C.recipientBytes(C.take()) });
 const tried = await simulate(elsewhere);
-if (tried.some((l) => l.includes("TermsNotSigned"))) await refused("a first buy sent on with its tokens to another key", await relay(elsewhere, { mintSeed: mintSeed2 }), "TermsNotSigned");
+if (tried.some((l) => l.includes("TermsNotSigned"))) refused("a first buy sent on with its tokens to another key", await relay(elsewhere, { mintSeed: mintSeed2 }), "TermsNotSigned");
 else {
   log("NOT REFUSED: a first buy sent on with its tokens to another key; the program on devnet says:", tried.at(-1));
   process.exitCode = 1;
@@ -225,14 +211,14 @@ if (!moreBought.some((l) => l.includes("TermsNotSigned"))) process.exitCode = 1;
 // the same payment sent as a creation w/o its buy: simulated first, a program w/o the check pays the buy to the relayer
 const noBuy = await createIx(c2, relayer, pay, fields2);
 const triedNoBuy = await simulate(noBuy);
-if (triedNoBuy.some((l) => l.includes("BadPayment"))) await refused("a first buy's payment sent as a creation without the buy", await relay(noBuy, { mintSeed: mintSeed2 }), "BadPayment");
+if (triedNoBuy.some((l) => l.includes("BadPayment"))) refused("a first buy's payment sent as a creation without the buy", await relay(noBuy, { mintSeed: mintSeed2 }), "BadPayment");
 else {
   log("NOT REFUSED: a first buy's payment sent as a creation without the buy; the program on devnet says:", triedNoBuy.at(-1));
   process.exitCode = 1;
 }
 t0 = Date.now();
 const withBuy = await createAndBuyIx(c2, relayer, client.tree, pay, fields2);
-r = await must(withBuy, { mintSeed: mintSeed2 });
+r = await mustRelay(withBuy, { mintSeed: mintSeed2 });
 const firstPiece = { pay, relayFee: 0n, spend: FIRST, to: C.payKey("out", pay.spends), refund: C.payKey("refund", pay.spends), minTokensOut: 0n, ix: withBuy };
 const firstEv = C.bought(firstPiece, r.logs, mint2);
 await C.refreshAssets();
@@ -247,7 +233,7 @@ if (!made2 || firstEv.sol !== FIRST || !onePct || C.balance(mint2) !== firstEv.t
 // the next buy (anyone's, hers too) pays the opening fee
 const madeAt2 = Number(made2.time);
 const [next] = await C.buyInPieces({ c: c2, curve: tradingAt(await curveOf(c2), (await clock()) - 2), amount: 2_000_000n, relayer });
-const nextEv = C.bought(next, await confirmedLogs(await must(next.ix)), mint2);
+const nextEv = C.bought(next, await confirmedLogs(await mustRelay(next.ix)), mint2);
 const nextBps = openingFee(opening2, Number(nextEv.time) - madeAt2, OWN2);
 const nextRight = nextEv.fee === (nextEv.sol * BigInt(nextBps) + 9_999n) / 10_000n && nextEv.reward === rewardsPart(nextEv.fee, nextBps);
 log(`the next buy, ${Number(nextEv.time) - madeAt2} s after, paid the opening fee of ${(nextBps / 100).toFixed(2)}%:`, nextRight, "|", sol(nextEv.fee), "of", sol(nextEv.sol), "SOL,",
@@ -273,7 +259,7 @@ log("a sale with its limit at 1% while the opening fee falls:", slipped ? "refus
 if (!slipped) process.exitCode = 1;
 for (const p of await C.sellInPieces({ c: c2, curve: tradingAt(await curveOf(c2), (await clock()) - 2), amount: part, relayer })) {
   if (!cut(p)) throw new Error("a sale of a third isn't cut");
-  const ev = C.sold(p, await confirmedLogs(await must(p.ix)));
+  const ev = C.sold(p, await confirmedLogs(await mustRelay(p.ix)));
   const into = Number(ev.time) - madeAt2, bps = openingFee(opening2, into, OWN2);
   const right = !ev.buy && ev.fee === ((ev.sol + ev.fee) * BigInt(bps) + 9_999n) / 10_000n && ev.reward === rewardsPart(ev.fee, bps);
   log(`a sale ${into} s after the creation paid ${(bps / 100).toFixed(2)}%:`, right, "|", sol(ev.fee), "of", sol(ev.sol + ev.fee), "SOL | above its minimum:", ev.sol - ev.relayFee >= p.minSolOut);
@@ -295,31 +281,31 @@ log("a payment proved twice shows the same", shown(pay).length, "notes:", alike,
 if (!alike || shown(pay).length !== SPENDS) process.exitCode = 1;
 const tweak = (f) => { const ix = { ...good, data: Buffer.from(good.data), accounts: good.accounts.map((a) => ({ ...a })) }; f(ix); return ix; };
 const payAt = (data) => { for (let at = 8; ; at++) if (data.readUInt32LE(at) === data.length - at - 4 && data[at + 4] === RING_TRANSACT) return at; };
-await refused("an instruction that isn't a creation, trade or exit", await relay(tweak((ix) => disc("set_relayer").forEach((b, i) => (ix.data[i] = b)))), "Not a curve creation, trade or exit.");
-await refused("another signer", await relay(tweak((ix) => (ix.accounts[1].role = AccountRole.READONLY_SIGNER))), "Only the relayer signs.");
-await refused("the relayer out of its place", await relay(tweak((ix) => (ix.accounts[12] = { address: carol.address, role: AccountRole.WRITABLE_SIGNER }))), "The relayer isn't where it signs.");
+refused("an instruction that isn't a creation, trade or exit", await relay(tweak((ix) => disc("set_relayer").forEach((b, i) => (ix.data[i] = b)))), "Not a curve creation, trade or exit.");
+refused("another signer", await relay(tweak((ix) => (ix.accounts[1].role = AccountRole.READONLY_SIGNER))), "Only the relayer signs.");
+refused("the relayer out of its place", await relay(tweak((ix) => (ix.accounts[12] = { address: carol.address, role: AccountRole.WRITABLE_SIGNER }))), "The relayer isn't where it signs.");
 // w/ no proof fee configured this one would land and spend pay
 if (C.proofFee > 0n) {
-  const short = await relay(buyIx(c, client.tree, pay, { relayer, relayFee: fee - C.proofFee }));
-  await refused("a relay fee of the network fees alone", short, "The relay fee doesn't cover the network and proof fees.");
-  const named = short.code === "ProofFee" && short.proofFee === cfg.proofFee;
+  const shortFee = await relay(buyIx(c, client.tree, pay, { relayer, relayFee: fee - C.proofFee }));
+  refused("a relay fee of the network fees alone", shortFee, "The relay fee doesn't cover the network and proof fees.");
+  const named = shortFee.code === "ProofFee" && shortFee.proofFee === cfg.proofFee;
   log("  the refusal names the fee:", named);
   if (!named) process.exitCode = 1;
 } else log("a trade pays the network cost alone: no proof fee");
-await refused("a relay fee a lamport short", await relay(buyIx(c, client.tree, pay, { relayer, relayFee: fee - 1n })), `The relay fee doesn't cover the network ${C.proofFee > 0n ? "and proof " : ""}fees.`);
-await refused("a payment with a deposit (from the relayer)", await relay(tweak((ix) => (ix.data[payAt(ix.data) + 4 + 1 + 8 + 49 + 1] = 0))), "A relayed payment only makes one withdrawal from the pool.");
+refused("a relay fee a lamport short", await relay(buyIx(c, client.tree, pay, { relayer, relayFee: fee - 1n })), `The relay fee doesn't cover the network ${C.proofFee > 0n ? "and proof " : ""}fees.`);
+refused("a payment with a deposit (from the relayer)", await relay(tweak((ix) => (ix.data[payAt(ix.data) + 4 + 1 + 8 + 49 + 1] = 0))), "A relayed payment only makes one withdrawal from the pool.");
 // the program reads an ix's fields in order and nothing after them, so a payment made up past them isn't the one to check
 const unpaid = await exitIx(carol.address, await C.withdrawal({ asset: SOL_MINT, amount: 2_000_000n, to: await exitVault(carol.address), payer: relayer }), { relayer });
-await refused("an exit that pays the relayer nothing", await relay(unpaid), "The relay fee doesn't cover the network fees.");
+refused("an exit that pays the relayer nothing", await relay(unpaid), "The relay fee doesn't cover the network fees.");
 const madeUp = Buffer.concat([Buffer.from([RING_TRANSACT]), Buffer.alloc(57), Buffer.from([1, 1]), u64(10n * SOL), Buffer.alloc(36), Buffer.from([2]), Buffer.alloc(198)]);
 if (readRingTransfer(madeUp).transfers[0].amount !== 10n * SOL) throw new Error("the made-up payment doesn't read as one");
-await refused("the same with a made-up payment and fee after its own", await relay({ ...unpaid, data: Buffer.concat([unpaid.data, u64(1_000_000n), vec(madeUp)]) }), "No payment in the instruction.");
-await refused("a buy over its price", await relay(buyIx(c, client.tree, pay, { minTokensOut: 10n ** 15n, relayer })), "Slippage");
+refused("the same with a made-up payment and fee after its own", await relay({ ...unpaid, data: Buffer.concat([unpaid.data, u64(1_000_000n), vec(madeUp)]) }), "No payment in the instruction.");
+refused("a buy over its price", await relay(buyIx(c, client.tree, pay, { minTokensOut: 10n ** 15n, relayer })), "Slippage");
 // its tokens sent elsewhere than the payment signed. simulated first: a program w/o the check would pay them out and
 // spend pay
 const turned = buyIx(c, client.tree, pay, { to: C.recipientBytes(C.take()), relayer });
 const trial = await simulate(turned);
-if (trial.some((l) => l.includes("TermsNotSigned"))) await refused("a buy sent on with its tokens to another key", await relay(turned), "TermsNotSigned");
+if (trial.some((l) => l.includes("TermsNotSigned"))) refused("a buy sent on with its tokens to another key", await relay(turned), "TermsNotSigned");
 else {
   log("NOT REFUSED: a buy sent on with its tokens to another key; the program on devnet says:", trial.at(-1));
   process.exitCode = 1;
@@ -344,7 +330,7 @@ const strays = C.strays(moveFee);
 log("notes before:", setsOf(C, SOL_MINT), "| to move in:", strays.length);
 for (const set of strays) {
   const p = await C.moveIn(set, { relayer });
-  await must(p.ix);
+  await mustRelay(p.ix);
   C.exited(p);
 }
 const [joined, ...apart] = C.holdings(SOL_MINT);
@@ -352,7 +338,7 @@ log("moved in", strays.length, "through the relay in", secs(t0), "s, each for", 
 if (!strays.length || apart.length) throw new Error("the ring's SOL isn't in one set");
 const several = joined.list.length;
 pieces = await C.buyInPieces({ c, curve: await curveOf(c), amount: C.balance(SOL_MINT), relayer });
-evs = [C.bought(pieces[0], (await must(pieces[0].ix)).logs, mint)];
+evs = [C.bought(pieces[0], (await mustRelay(pieces[0].ix)).logs, mint)];
 log("a buy with everything:", pieces.length, "payment of", several, "notes | left behind", sol(C.balance(SOL_MINT)), "SOL, under a hundredth:", C.balance(SOL_MINT) > 0n && C.balance(SOL_MINT) * 100n <= joined.total);
 if (pieces.length !== 1 || pieces[0].pay.spends.length !== several) throw new Error("that buy didn't spend the set at once");
 
@@ -370,7 +356,7 @@ log("sell all through the relay:", results.length, "payment of", first.pay.spend
 pieces = await C.sellInPieces({ c, curve: await curveOf(c), amount: sum(first.pay.spends.map((u) => u.amount)), relayer });
 const twice = await Promise.all([relay(pieces[0].ix), relay(pieces[0].ix)]);
 const ok = twice.find((x) => x.status === 200);
-await refused("the same piece sent twice at once", twice.find((x) => x !== ok) ?? {}, "This payment is already being sent.");
+refused("the same piece sent twice at once", twice.find((x) => x !== ok) ?? {}, "This payment is already being sent.");
 relayed.push(ok.sig);
 C.sold(pieces[0], ok.logs);
 log("retry:", pieces.length, "piece, whole:", pieces.every(emptied), "| tokens left", C.balance(mint), "| ring SOL", sol(C.balance(SOL_MINT)));
@@ -385,7 +371,7 @@ const dep = await submit(await signTransaction([carol.keyPair], await buildDepos
 })));
 const notes = await mainPoolSol(client, carolKey, dep.slot);
 const top = await C.topUp({ owner: carolKey, notes, relayer, relayFee: topUpFee });
-r = await must(await exitIx(relayer, top, { relayer }));
+r = await mustRelay(await exitIx(relayer, top, { relayer }));
 C.add(top.utxo);
 log("top-up through the relay: ring note", sol(top.utxo.amount), "| ring SOL", sol(C.balance(SOL_MINT)));
 
@@ -402,7 +388,6 @@ const fetched = secs(t0);
 const R = await RingWallet.fromSignature(client, signature);
 t0 = Date.now();
 const found = await R.scan(history);
-const noteKey = (u) => [u.key, u.id, u.asset, u.amount, Buffer.from(u.blinding).toString("hex"), u.spent].join(":");
 const same = JSON.stringify(C.utxos.map(noteKey).sort()) === JSON.stringify(R.utxos.map(noteKey).sort());
 log("recovery from /api/curve/history:", history.length, "records in", fetched, "s, matched in", secs(t0), "s | notes", found.notes, `(${found.unspent} unspent)`,
   "| unreadable", found.unread, "| same as carol's own record:", same);
@@ -435,13 +420,13 @@ const caughtUp = async () => {
   }
 };
 const [onR, onD] = await Promise.all([buyOn(R), buyOn(D)]);
-R.bought(onR, (await must(onR.ix)).logs, mint);
+R.bought(onR, (await mustRelay(onR.ix)).logs, mint);
 const clash = await relay(onD.ix);
 const known = await caughtUp();
 await D.read(known.slice(history.length));
 const behind = !D.current(onD.pay.spends);
 const again = await buyOn(D);
-D.bought(again, (await must(again.ix)).logs, mint);
+D.bought(again, (await mustRelay(again.ix)).logs, mint);
 const later = await caughtUp();
 const stopped = [400, 409].includes(clash.status) && !clash.code;
 log("two devices buying at once: the second refused before sending:", stopped, `(${clash.status}: ${clash.error})`, "| knows why once it reads on:", behind, "| then bought");
@@ -490,13 +475,13 @@ const c3 = await curveAccounts(mint3);
 const opening3 = { feeBps: 300, seconds: 86_400 };
 const OWN3 = feeFor("floor");
 pay = await settled(() => R.withdrawal({ asset: SOL_MINT, amount: cost, to: c3.solVault, payer: relayer }));
-r = await must(await createIx(c3, relayer, pay, { name: "Bond Test", symbol: "BND", uri: meta3.uri, opening: opening3, rewards: "floor" }), { mintSeed: seed3.toString("base64") });
+r = await mustRelay(await createIx(c3, relayer, pay, { name: "Bond Test", symbol: "BND", uri: meta3.uri, opening: opening3, rewards: "floor" }), { mintSeed: seed3.toString("base64") });
 R.settle(pay.spends, pay.rest);
 await R.refreshAssets();
 const madeAt3 = Number(createdEvent(r.logs).time);
 const bonding = await settled(async () => R.buyInPieces({ c: c3, curve: tradingAt(await curveOf(c3), (await clock()) - 2), amount: BOND_BUY, relayer }));
 if (bonding.length !== 1) throw new Error("the buy that bonds takes more than one payment");
-r = await must(bonding[0].ix);
+r = await mustRelay(bonding[0].ix);
 const bondEv = R.bought(bonding[0], r.logs, mint3);
 const bondBps = openingFee(opening3, Number(bondEv.time) - madeAt3, OWN3);
 const bondRight = bondEv.fee === (bondEv.sol * BigInt(bondBps) + 9_999n) / 10_000n && bondEv.reward === rewardsPart(bondEv.fee, bondBps) && !!bondedEvent(r.logs);
@@ -515,7 +500,7 @@ for (let i = 0; first3?.status !== 200; i++) {
 relayed.push(first3.sig);
 const poolEvs = [R.bought(poolBuy, first3.logs, mint3)];
 const poolSales = await settled(async () => R.sellInPieces({ c: c3, curve: tradingAt(await curveOf(c3), await clock()), amount: R.balance(mint3) / 3n, relayer, slippageBps: 2_000n }));
-for (const p of poolSales) poolEvs.push(R.sold(p, (await must(p.ix)).logs));
+for (const p of poolSales) poolEvs.push(R.sold(p, (await mustRelay(p.ix)).logs));
 const paysOnePct = (ev) => ev.pool && ev.fee === ((ev.buy ? ev.sol : ev.sol + ev.fee) * BigInt(OWN3) + 9_999n) / 10_000n;
 const asked = openingFee(opening3, Number(poolEvs.at(-1).time) - madeAt3, OWN3);
 log("its pool's trades after it:", poolEvs.map((ev) => `${ev.buy ? "a buy" : "a sale"} paid ${OWN3 / 100}%: ${paysOnePct(ev)}`).join(", "), `| the opening would ask ${(asked / 100).toFixed(2)}%`);
@@ -543,11 +528,7 @@ log("exit in pieces through the relay:", exits.length, "pieces in", secs(t0), "s
   got === total - sum(exits.map((p) => p.relayFee)), "| sent again:", sent.again, "| ring SOL left", sol(R.balance(SOL_MINT)));
 
 // ---- the relayer's books: every relayed tx read back
-let net = 0n;
-for (const sig of relayed) {
-  const t = await rpc.getTransaction(sig, { encoding: "json", maxSupportedTransactionVersion: 1, commitment: "confirmed" }).send();
-  net += BigInt(t.meta.postBalances[0]) - BigInt(t.meta.preBalances[0]);
-}
+const net = await payerNet(rpc, relayed);
 for (const w of [fresh, carol]) {
   const left = await balance(w.address);
   if (left > 5_000n) await send([transfer(w, deployer.address, left - 5_000n)], [w]);

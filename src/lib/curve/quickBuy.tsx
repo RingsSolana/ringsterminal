@@ -5,7 +5,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { address } from "@solana/kit";
 import * as ring from "@/lib/curve/ring.mjs";
 import { lamportsOf } from "@/lib/curve/amounts";
-import { CurveError, NEW_CURVE, type PieceUpdate } from "@/lib/curve/member";
+import { NEW_CURVE, type PieceUpdate } from "@/lib/curve/member";
 import { useRing } from "@/lib/curve/useRing";
 
 type Quick = { mint: string | null; state: "idle" | "proving" | "sending" | "done" | "failed"; text: string };
@@ -62,7 +62,7 @@ export function QuickBuyProvider({ children }: { children: ReactNode }) {
         if (res.unknown.length && !res.landed.length) return setQuick({ mint, state: "failed", text: "Not confirmed yet: rescan your ring later" });
         setQuick({ mint, state: res.landed.length ? "done" : "failed", text: res.landed.length ? "Bought in part" : res.refused[0].error.message });
       } catch (e) {
-        setQuick({ mint, state: "failed", text: e instanceof CurveError ? e.message : (e as Error).message });
+        setQuick({ mint, state: "failed", text: (e as Error).message });
       } finally {
         busy.current = false;
       }

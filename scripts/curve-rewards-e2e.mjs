@@ -8,9 +8,7 @@
 //   with the devnet site up on 3101 (RINGS_CURVE=1 in .env.devnet.local):
 //   node scripts/curve-rewards-e2e.mjs   [origin, default http://127.0.0.1:3101]   up to ~80 min, ~0.05 devnet SOL
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
 import {
-  createKeyPairSignerFromBytes,
   createKeyPairSignerFromPrivateKeyBytes,
   generateKeyPairSigner,
   signBytes,
@@ -24,15 +22,13 @@ import {
   relayCost, rewardsEvent, rewardsPart, stakeAddress, stakeEvent, stakeRent, tradingAt, unstakeEvent,
 } from "./curve-ring.mjs";
 import { fund } from "./curve-fund.mjs";
-import { historyOf, keyRelayer, onCrash, relayKit, serviceApi, serviceClient, serviceConfig, settled, transfer } from "./curve-e2e.mjs";
+import { cut, emptied, png, short, sleep, sol } from "./curve-bits.mjs";
+import { deployerSigner, historyOf, keyRelayer, notRefused, onCrash, relayKit, serviceApi, serviceClient, serviceConfig, settled, transfer } from "./curve-e2e.mjs";
 
 const ORIGIN = process.argv[2] ?? "http://127.0.0.1:3101";
 const KEY_SEND = 10_000n;
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
-const sol = (l) => (Number(l) / 1e9).toFixed(9);
-const short = (a) => `${String(a).slice(0, 4)}…${String(a).slice(-4)}`;
 const b64 = (b) => Buffer.from(b).toString("base64");
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const fail = (what) => {
   console.error("FAILED:", what);
   process.exitCode = 1;
@@ -42,7 +38,7 @@ let sweep = async () => {};
 onCrash(() => sweep());
 
 const api = serviceApi(ORIGIN);
-const refused = async (label, r, want) => {
+const refused = (label, r, want) => {
   const hit = r.status >= 400 && (r.error === want || r.code === want);
   log(`refused ${label}: ${hit ? want : `NOT AS EXPECTED: ${r.status} ${r.error} ${r.code ?? ""}`}`);
   if (!hit) process.exitCode = 1;
@@ -52,18 +48,14 @@ const cfg = await serviceConfig(api);
 const relayer = cfg.relayer;
 const client = await serviceClient(ORIGIN);
 const rpc = client.solanaRpc;
-const { relay, send, submit, curveOf } = relayKit(rpc, api);
+const { relay, send, submit, curveOf, clock } = relayKit(rpc, api);
 // ix signed by its key (seed), sent by the relayer
 const keyRelay = keyRelayer(rpc, relay, relayer);
 // relay or throw, the reply rides along as e.body. seed: the key that signs it too
-async function must(ix, extra, seed) {
-  const r = await (seed ? keyRelay(ix, seed, extra) : relay(ix, extra));
-  if (r.status !== 200) throw Object.assign(new Error(`relay refused: ${r.status} ${r.error} ${r.code ?? ""}`), { body: r });
-  return r;
+async function mustRelay(ix, extra, seed) {
+  return notRefused(await (seed ? keyRelay(ix, seed, extra) : relay(ix, extra)));
 }
-const deployer = await createKeyPairSignerFromBytes(
-  Uint8Array.from(JSON.parse(readFileSync(new URL("../../onchain/.keys/devnet-deployer.json", import.meta.url), "utf8"))),
-);
+const deployer = await deployerSigner();
 const balance = async (a) => BigInt((await rpc.getBalance(a, { commitment: "confirmed" }).send()).value);
 const start = await balance(deployer.address);
 log("service at", ORIGIN, "| relayer", short(relayer), "| deployer has", sol(start), "SOL");
@@ -72,7 +64,6 @@ const stakeOf = async (mint, key) => {
   const v = (await rpc.getAccountInfo(await stakeAddress(mint, key), { encoding: "base64", commitment: "confirmed" }).send()).value;
   return v ? readStake(Buffer.from(v.data[0], "base64")) : null;
 };
-const clock = async () => Number(await rpc.getBlockTime(await rpc.getSlot({ commitment: "confirmed" }).send()).send());
 // the relayer's lamport change in tx `sig`
 async function relayerNet(sig) {
   const tx = await rpc.getTransaction(sig, { encoding: "json", maxSupportedTransactionVersion: 1, commitment: "confirmed" }).send();
@@ -96,7 +87,7 @@ const signature = await signBytes(carol.keyPair.privateKey, new TextEncoder().en
 const C = await RingWallet.fromSignature(client, signature);
 C.proofFee = BigInt(cfg.proofFee);
 await C.scan(await served());
-await fund(C, { wallet: carol.address, amount: 500_000_000n, relayer, deposit: async (tx) => submit(await signTransaction([carol.keyPair], tx)), relay: must });
+await fund(C, { wallet: carol.address, amount: 500_000_000n, relayer, deposit: async (tx) => submit(await signTransaction([carol.keyPair], tx)), relay: mustRelay });
 sweep = async () => {
   const out = await settled(() => C.exitInPieces({ to: deployer.address, amount: C.balance(SOL_MINT), relayer })).catch(() => []);
   for (const p of out) await relay(p.ix).catch(() => {});
@@ -106,7 +97,6 @@ sweep = async () => {
 log("carol entered 0.5 SOL | ring SOL", sol(C.balance(SOL_MINT)));
 
 // ---- two coins: rewards to the holders on one, to the creator (a key in carol's ring) on the other
-const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
 const rent0 = BigInt(await rpc.getMinimumBalanceForRentExemption(0n).send());
 async function makeCoin(name, symbol, rewards) {
   const seed = randomBytes(32);
@@ -117,7 +107,7 @@ async function makeCoin(name, symbol, rewards) {
   const cost = (await createCost(client)) + rent0;
   const trade = rewards === "creator" ? { side: "create", mint, creator: true } : undefined;
   const pay = await settled(() => C.withdrawal({ asset: SOL_MINT, amount: cost, to: c.solVault, payer: relayer, trade }));
-  const r = await must(await createIx(c, relayer, pay, { name, symbol, uri: meta.uri, opening: null, rewards }), { mintSeed: seed.toString("base64") });
+  const r = await mustRelay(await createIx(c, relayer, pay, { name, symbol, uri: meta.uri, opening: null, rewards }), { mintSeed: seed.toString("base64") });
   C.settle(pay.spends, pay.rest);
   await C.refreshAssets();
   if (rewards === "creator") C.creators.set(mint, { mint, key: pay.terms.key, id: C.payKey("creator", pay.spends), claims: new Map() });
@@ -134,22 +124,24 @@ for (const [x, kind, want] of [[H, HOLDERS, "holders"], [K, CREATOR, "creator"]]
 const board = await api("/api/curve/coins");
 const rowH = board.coins?.find((x) => x.mint === H.mint), rowK = board.coins?.find((x) => x.mint === K.mint);
 log("the board tells their fees and rewards:", rowH?.feeBps, rowH?.rewards, "|", rowK?.feeBps, rowK?.rewards);
-if (rowH?.feeBps !== 150 || rowH?.rewards !== "holders" || rowK?.feeBps !== 150 || rowK?.rewards !== "creator") fail("the board's rows");
+if (rowH?.feeBps !== feeFor("holders") || rowH?.rewards !== "holders" || rowK?.feeBps !== feeFor("creator") || rowK?.rewards !== "creator") fail("the board's rows");
 
 // ---- trades: each pays the coin's 1.5%, 0.7% of the trade goes into the rewards
 async function buy(x, amount) {
   const pieces = await settled(async () => C.buyInPieces({ c: x.c, curve: tradingAt(await curveOf(x.c), (await clock()) - 2), amount, relayer }));
-  return Promise.all(pieces.map(async (p) => C.bought(p, (await must(p.ix)).logs, x.mint)));
+  return Promise.all(pieces.map(async (p) => C.bought(p, (await mustRelay(p.ix)).logs, x.mint)));
 }
 async function sell(x, amount) {
   const pieces = await settled(async () => C.sellInPieces({ c: x.c, curve: tradingAt(await curveOf(x.c), (await clock()) - 2), amount, relayer }));
   const evs = [];
-  for (const p of pieces) evs.push(C.sold(p, (await must(p.ix)).logs));
+  for (const p of pieces) evs.push(C.sold(p, (await mustRelay(p.ix)).logs));
   return evs;
 }
 const evs = [...(await buy(H, 300_000_000n)), ...(await buy(K, 60_000_000n))];
 evs.push(...(await sell(H, C.balance(H.mint) / 2n)));
-const rightFee = (ev) => ev.reward === rewardsPart(ev.fee, 150) && ev.fee === (((ev.buy ? ev.sol : ev.sol + ev.fee) * 150n + 9_999n) / 10_000n);
+// the creator coin trades at the same fee
+const feeBps = feeFor("holders");
+const rightFee = (ev) => ev.reward === rewardsPart(ev.fee, feeBps) && ev.fee === (((ev.buy ? ev.sol : ev.sol + ev.fee) * BigInt(feeBps) + 9_999n) / 10_000n);
 log("trades:", evs.map((ev) => `${ev.buy ? "buy" : "sale"} ${sol(ev.sol)} fee ${sol(ev.fee)} reward ${sol(ev.reward)} right: ${rightFee(ev)}`).join(" | "));
 if (!evs.every(rightFee)) fail("a trade's fee or reward");
 const potH = (await curveOf(H.c)).rewards, heldK = (await curveOf(K.c)).rewards;
@@ -158,33 +150,31 @@ log("holders' pot", sol(potH.pot), "held", sol(potH.held), "| creator's held", s
 // ---- refusals before the stakes
 // records that don't lead to the head the stake's payment signed
 const wrong = await settled(async () => C.stakePiece({ c: H.c, plan: await C.stakePlan({ c: H.c, amount: 1_000_000_000n }), relayer }));
-await refused("a stake whose records don't match its head", await keyRelay(wrong.ix, wrong.seed, { records: wrong.pay.terms.records.slice(1).map(b64) }), "This stake's payout records don't match.");
-await refused("a stake without its records", await keyRelay(wrong.ix, wrong.seed), "This stake's payout records don't match.");
+refused("a stake whose records don't match its head", await keyRelay(wrong.ix, wrong.seed, { records: wrong.pay.terms.records.slice(1).map(b64) }), "This stake's payout records don't match.");
+refused("a stake without its records", await keyRelay(wrong.ix, wrong.seed), "This stake's payout records don't match.");
 // only its own key opens a stake
-await refused("a stake its key didn't sign", await relay(wrong.ix, { records: wrong.pay.terms.records.map(b64) }), "Bad signature.");
-await refused("a stake another key signed", await keyRelay(wrong.ix, C.signKey("not-this-stake").seed, { records: wrong.pay.terms.records.map(b64) }), "The key's signature doesn't match.");
+refused("a stake its key didn't sign", await relay(wrong.ix, { records: wrong.pay.terms.records.map(b64) }), "Bad signature.");
+refused("a stake another key signed", await keyRelay(wrong.ix, C.signKey("not-this-stake").seed, { records: wrong.pay.terms.records.map(b64) }), "The key's signature doesn't match.");
 // a stake on the creator coin
 const onK = await settled(async () => C.stakePiece({ c: K.c, plan: await C.stakePlan({ c: K.c, amount: C.balance(K.mint) / 2n }), relayer }));
-await refused("a stake on a coin whose rewards go to its creator", await keyRelay(onK.ix, onK.seed, { records: onK.pay.terms.records.map(b64) }), "NotForHolders");
+refused("a stake on a coin whose rewards go to its creator", await keyRelay(onK.ix, onK.seed, { records: onK.pay.terms.records.map(b64) }), "NotForHolders");
 
 // ---- stake A: half the tokens w/ only 3 payout records, so it gets refilled below. stake B: all the rest, ended right
 // away. each opens on carol's SOL that an exit sends to its address first: its rent + what it keeps for refills (back
 // when it ends), and the stake's network cost.
 const holds = (await stakeRent(client)) + REFILL_SOL;
-const allRecords = C.payoutRecords.bind(C);
 // a stake of about `amount` of the holders coin w/ `records` payout records, its SOL sent first.
 // unfunded: it's also sent once before that, to get refused
 async function stake(amount, records, unfunded) {
   const plan = await settled(() => C.stakePlan({ c: H.c, amount }));
-  C.payoutRecords = (key, from, count) => allRecords(key, from, Math.min(count, records));
-  const p = await settled(() => C.stakePiece({ c: H.c, plan, relayer })).finally(() => (C.payoutRecords = allRecords));
-  if (unfunded) await refused("a stake whose SOL isn't at its address yet", await keyRelay(p.ix, p.seed, { records: p.pay.terms.records.map(b64) }), "Unfunded");
+  const p = await settled(() => C.stakePiece({ c: H.c, plan, relayer, records }));
+  if (unfunded) refused("a stake whose SOL isn't at its address yet", await keyRelay(p.ix, p.seed, { records: p.pay.terms.records.map(b64) }), "Unfunded");
   const pieces = await settled(async () => C.exitInPieces({ to: plan.address, amount: plan.short + (await relayCost(client)), relayer }));
   if (pieces.length !== 1) throw new Error(`a stake's SOL in ${pieces.length} exits`);
-  const ex = await must(pieces[0].ix);
+  const ex = await mustRelay(pieces[0].ix);
   C.exited(pieces[0]);
   const again = await C.stakePlan({ c: H.c, amount });
-  const r = await must(p.ix, { records: p.pay.terms.records.map(b64) }, p.seed);
+  const r = await mustRelay(p.ix, { records: p.pay.terms.records.map(b64) }, p.seed);
   C.staked(p, r, H.mint);
   return { p, r, plan, again, nets: [await relayerNet(ex.sig), await relayerNet(r.sig)] };
 }
@@ -204,8 +194,8 @@ log("stake A:", short(pA.key), "tokens", evA?.tokens, "= its piece:", evA?.token
   "| stake B:", short(pB.key), evB?.tokens, "| staked in all", evB?.staked, "| B has its 336 records:", pB.pay.terms.records.length === PAYOUT_RECORDS);
 log("their addresses hold", sol(heldA), "and", sol(heldB), "= a stake's rent and what its refills take:", heldA === holds && heldB === holds,
   "| the relayer's lamports in each exit and stake:", nets.join(", "), "| never less:", nets.every((n) => n >= 0n));
-log("stake A cut:", pA.pay.rest.amount > 0n && String(pA.tokens).replace(/0+$/, "").length <= 3, "| B takes all that was left:", pB.tokens === restOfH && pB.pay.rest.amount === 0n, "| the coin left in the ring", C.balance(H.mint));
-if (pA.pay.rest.amount === 0n || pB.tokens !== restOfH || C.balance(H.mint) !== 0n) fail("a stake of everything, or the cut of one of half");
+log("stake A cut:", cut(pA), "| B takes all that was left:", pB.tokens === restOfH && emptied(pB), "| the coin left in the ring", C.balance(H.mint));
+if (emptied(pA) || pB.tokens !== restOfH || C.balance(H.mint) !== 0n) fail("a stake of everything, or the cut of one of half");
 if (!evA || !evB || evA.tokens !== pA.tokens || !headA || stA.fee_due !== 0n || stB.tokens !== pB.tokens) fail("the stakes");
 if (A.again.key !== pA.key || A.again.short !== 0n || heldA !== holds || heldB !== holds) fail("the stakes' SOL");
 if (!nets.every((n) => n >= 0n)) fail("the relayer put up SOL for a stake");
@@ -216,16 +206,16 @@ if (list[atA] !== 3 || list[atB] !== PAYOUT_RECORDS) fail("the stakes list");
 // ---- what the keys sign: refusals, a refill, an unstake, a claim
 const sA = C.stakes.get(pA.key), sB = C.stakes.get(pB.key);
 const fullB = await C.payoutRecords(pB.key, 0, PAYOUT_RECORDS);
-await refused("a refill of records not running low", await keyRelay(await refillIx(H.mint, pB.key, { relayer, head: payoutChain(fullB)[0], relayFee: KEY_SEND }), C.seedOf(sB), { records: fullB.map(b64), from: 0 }),
+refused("a refill of records not running low", await keyRelay(await refillIx(H.mint, pB.key, { relayer, head: payoutChain(fullB)[0], relayFee: KEY_SEND }), C.seedOf(sB), { records: fullB.map(b64), from: 0 }),
   "This stake's payout records aren't running low yet.");
 const fullA = await C.payoutRecords(pA.key, 0, PAYOUT_RECORDS);
 const refillA = await refillIx(H.mint, pA.key, { relayer, head: payoutChain(fullA)[0], relayFee: KEY_SEND });
-await refused("a refill signed by another key", await keyRelay(refillA, C.seedOf(sB), { records: fullA.map(b64), from: 0 }), "The key's signature doesn't match.");
-await refused("a refill whose fee is short", await keyRelay(await refillIx(H.mint, pA.key, { relayer, head: payoutChain(fullA)[0], relayFee: 5_000n }), C.seedOf(sA), { records: fullA.map(b64), from: 0 }),
+refused("a refill signed by another key", await keyRelay(refillA, C.seedOf(sB), { records: fullA.map(b64), from: 0 }), "The key's signature doesn't match.");
+refused("a refill whose fee is short", await keyRelay(await refillIx(H.mint, pA.key, { relayer, head: payoutChain(fullA)[0], relayFee: 5_000n }), C.seedOf(sA), { records: fullA.map(b64), from: 0 }),
   "The relay fee doesn't cover the network fees.");
-await refused("a refill that starts at another payout", await keyRelay(refillA, C.seedOf(sA), { records: fullA.map(b64), from: 1 }), "Moved");
+refused("a refill that starts at another payout", await keyRelay(refillA, C.seedOf(sA), { records: fullA.map(b64), from: 1 }), "Moved");
 const fewA = fullA.slice(0, 95);
-await refused("a refill of too few records", await keyRelay(await refillIx(H.mint, pA.key, { relayer, head: payoutChain(fewA)[0], relayFee: KEY_SEND }), C.seedOf(sA), { records: fewA.map(b64), from: 0 }),
+refused("a refill of too few records", await keyRelay(await refillIx(H.mint, pA.key, { relayer, head: payoutChain(fewA)[0], relayFee: KEY_SEND }), C.seedOf(sA), { records: fewA.map(b64), from: 0 }),
   "Too few payout records.");
 r = await keyRelay(refillA, C.seedOf(sA), { records: fullA.map(b64), from: 0 });
 if (r.status !== 200) throw Object.assign(new Error(`refill: ${r.status} ${r.error}`), { body: r });
@@ -241,7 +231,7 @@ log("the stakes list after it: A", list[atA]);
 if (list[atA] !== PAYOUT_RECORDS) fail("the stakes list after the refill");
 
 // stake B ends right away: its tokens come back, and its SOL less the relayer's fee
-await refused("an unstake whose fee is short", await keyRelay(await C.unstakeIx(H.c, sB, { relayer, dueTo: relayer, relayFee: 5_000n }), C.seedOf(sB)),
+refused("an unstake whose fee is short", await keyRelay(await C.unstakeIx(H.c, sB, { relayer, dueTo: relayer, relayFee: 5_000n }), C.seedOf(sB)),
   "The relay fee doesn't cover the network fees.");
 const unB = await C.unstakeIx(H.c, sB, { relayer, dueTo: relayer, relayFee: KEY_SEND });
 r = await keyRelay(unB, C.seedOf(sB));
@@ -258,9 +248,9 @@ if (evUnB?.tokens !== pB.tokens || evUnB.fee !== KEY_SEND || evUnB.amount < held
 const cr = C.creators.get(K.mint);
 const index = (await curveOf(K.c)).rewards.claims;
 const claim = C.claimIx(K.c, cr, { relayer, relayFee: KEY_SEND, index });
-await refused("a claim signed by another key", await keyRelay(claim, C.seedOf(sA)), "The key's signature doesn't match.");
+refused("a claim signed by another key", await keyRelay(claim, C.seedOf(sA)), "The key's signature doesn't match.");
 const notCreator = claimCreatorIx(K.c, { key: pA.key, tree: client.tree, relayer, to: C.recipientBytes("claim:nobody:0"), relayFee: KEY_SEND });
-await refused("a claim by a key that isn't the creator's", await keyRelay(notCreator, C.seedOf(sA)), "NotCreator");
+refused("a claim by a key that isn't the creator's", await keyRelay(notCreator, C.seedOf(sA)), "NotCreator");
 const before = (await curveOf(K.c)).rewards.held;
 r = await keyRelay(claim, C.seedOf(cr));
 if (r.status !== 200) throw Object.assign(new Error(`claim: ${r.status} ${r.error}`), { body: r });
@@ -324,7 +314,7 @@ for (const x of [H, K]) {
   const tokens = E.balance(x.mint);
   if (tokens <= 0n) continue;
   const pieces = await settled(async () => E.sellInPieces({ c: x.c, curve: tradingAt(await curveOf(x.c), (await clock()) - 2), amount: tokens, relayer }));
-  for (const p of pieces) E.sold(p, (await must(p.ix)).logs);
+  for (const p of pieces) E.sold(p, (await mustRelay(p.ix)).logs);
 }
 sweep = async () => {
   const out = await settled(() => E.exitInPieces({ to: deployer.address, amount: E.balance(SOL_MINT), relayer })).catch(() => []);

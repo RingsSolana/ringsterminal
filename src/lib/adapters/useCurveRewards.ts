@@ -13,18 +13,16 @@ import { beforeSell, CLAIM_FLOOR, curveSdk, errorText, readFloor, readLoans, typ
 import { KEY_SEND_FEE } from "@/lib/curve/relay";
 import { usePoll } from "@/lib/hooks";
 import * as F from "@/lib/format";
-import { heldText, partOf } from "@/lib/curve/amounts";
+import { heldText, partOf, TOKEN } from "@/lib/curve/amounts";
 import { claimHref } from "@/lib/curve/links";
 import { feeText } from "@/lib/curve/opening";
 import { profileHref, redirectWords, type RedirectPaid } from "@/lib/curve/redirect";
 import { solscanAccount, solscanTx } from "@/lib/network";
+import type { Payout as CoinPayout, PayTerms } from "@/server/curveRedirect";
 import { cutAddress, everyText, sellsFor, SOL_UNIT, unitText, type Unit } from "./shared";
 
-const TOKEN = 1e6;
-// a payout of a redirected coin, as /api/curve/coins/<mint> sends it
-export type CoinPayout = { at: string; amount: string; wallet: string; sig: string | null; state: "sending" | "sent" };
-// min: least payout to a wallet, every: minutes between payouts, claimMin: least an account can claim (lamports)
-export type PayTerms = { min: string; every: number; claimMin: string };
+// a redirected coin's payouts and pay terms, as /api/curve/coins/<mint> sends them (claimMin in lamports)
+export type { CoinPayout, PayTerms };
 type RedirectPanel = {
   kind: RedirectPaid["kind"];
   avatar: string | null;

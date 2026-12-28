@@ -11,38 +11,31 @@
 // pair coins can't be closed, so their accts stay. a site on the same program (3101) may boost the floor coin too
 //   node scripts/curve-pair-devnet-e2e.mjs
 import { randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import {
   AccountRole,
-  createKeyPairSignerFromBytes,
   generateKeyPairSigner,
   getAddressEncoder,
   getBase64EncodedWireTransaction,
   getSignatureFromTransaction,
   signTransaction,
 } from "@solana/kit";
-import { SOL_MINT, createSprClient } from "@heliuslabs/spr";
-import { SignedTeePolicy } from "@heliuslabs/spr/client";
-import { compileUnsignedTransaction } from "@heliuslabs/spr/internal";
+import { SOL_MINT } from "@heliuslabs/spr";
 import { getCreateSplInterfaceInstructionAsync } from "@heliuslabs/spr/instructions";
-import { setting } from "./curve-devnet-id.mjs";
+import "./curve-devnet-id.mjs";
 import {
   CONFIG, CURVE, LOADER, MAX_RELAY_FEE, NATIVE_MINT, OWNER, RATE_ONE, ROUTE, RingWallet, TOKEN, TOTAL_SUPPLY, WSOL, boostEvents, boostIx, buyIx, buyPairIx,
   claimCreatorPairIx, claimEvent, claimFeesPairIx, createAndBuyPairIx, createCost, createPairIx, createdEvent, curveAccounts, exitPairIxs, exitVault,
   handInPairIx, handedInEvent, keySignature, keySignedTx, loanAddress, openTokenAccountIx, pairAddress, pairedEvent, payoutChain, payoutPairIx, pda, quoteBuy,
-  quoteHandIn, quoteBoost, quoteLoan, quoteSell, readConfig, readCurve, readPair, relayCost, repaidEvent, ringFetch, sellPairIx, stakeAddress, swappedEvent,
+  quoteHandIn, quoteBoost, quoteLoan, quoteSell, readConfig, readCurve, readPair, relayCost, repaidEvent, sellPairIx, stakeAddress, swappedEvent,
   tokenAccount, tradeEvent, u64, u8, unstakeEvent, unstakePairIx,
 } from "./curve-ring.mjs";
 import { inPair, minRateOf, pairsOn, poolRoute, quotePool, readPool } from "../src/lib/curve/pairs.mjs";
 import { fund } from "./curve-fund.mjs";
-import { heliusKey, transfer } from "./curve-e2e.mjs";
+import { sleep, sol } from "./curve-bits.mjs";
+import { deployerSigner, directKit, heliusClient, heliusKey, refusal, siteRelayerSigner, transfer } from "./curve-e2e.mjs";
 
 const { KEY, hide } = heliusKey({ logs: true });
 
-const HOST = "https://devnet.helius-rpc.com";
-const CU = 1_400_000;
 const ENTRY = 200_000_000n;
 const FIRST = 4_000_000n;
 const BUY = 4_000_000n;
@@ -58,10 +51,8 @@ const BOOST_SECONDS = 300;
 const BOND_MAX = 50_000_000n;
 
 const log = (...a) => console.log(...a.map(hide));
-const sol = (l) => (Number(l) / 1e9).toFixed(9);
 const usd = (u) => (Number(u) / 1e6).toFixed(6);
 const short = (a) => `${a.slice(0, 4)}…${a.slice(-4)}`;
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const less = (v, bps) => (v * (10_000n - bps)) / 10_000n;
 const enc = getAddressEncoder();
 let failed = 0;
@@ -73,24 +64,12 @@ const check = (what, ok) => {
   return ok;
 };
 
-const client = await createSprClient({
-  solanaRpcUrl: `${HOST}/?api-key=${KEY}`,
-  indexerUrl: `${HOST}/v1/spr?api-key=${KEY}`,
-  proverUrl: `${HOST}/v1/spr?api-key=${KEY}`,
-  proofDataSource: "prover",
-  proverTee: SignedTeePolicy.forNetwork("devnet"),
-  fetch: ringFetch(),
-});
+const client = await heliusClient(KEY);
 const rpc = client.solanaRpc;
-const signerOf = async (file) => createKeyPairSignerFromBytes(Uint8Array.from(JSON.parse(readFileSync(file, "utf8"))));
-const deployer = await signerOf(new URL("../../onchain/.keys/devnet-deployer.json", import.meta.url));
-const siteKey = setting("RINGS_CURVE_RELAYER_KEY") && resolve(fileURLToPath(new URL("..", import.meta.url)), setting("RINGS_CURVE_RELAYER_KEY"));
-const siteRelayer = siteKey && existsSync(siteKey) ? await signerOf(siteKey) : undefined;
-
-async function compile(instructions, feePayer) {
-  const lifetime = (await rpc.getLatestBlockhash().send()).value;
-  return compileUnsignedTransaction({ feePayer, lifetime, instructions, setupInstructions: [], computeUnitLimit: CU });
-}
+// compile and simulate from the kit; send goes through this suite's submit, whose error carries the tx's logs
+const { compile, simulate, simulated } = directKit(client);
+const deployer = await deployerSigner();
+const siteRelayer = await siteRelayerSigner();
 
 const send = async (instructions, signers) => submit(await signTransaction(signers.map((s) => s.keyPair), await compile(instructions, signers[0].address)));
 const sendBuilt = async (tx, signers) => submit(await signTransaction(signers.map((s) => s.keyPair), tx));
@@ -117,12 +96,6 @@ async function submit(signed) {
   throw new Error(`not confirmed: ${sig}`);
 }
 
-const simulated = async (signed) => {
-  const r = await rpc.simulateTransaction(getBase64EncodedWireTransaction(signed), { encoding: "base64", sigVerify: true, commitment: "confirmed" }).send();
-  return { err: r.value.err, logs: r.value.logs ?? [] };
-};
-const simulate = async (instructions, signers) => simulated(await signTransaction(signers.map((s) => s.keyPair), await compile(instructions, signers[0].address)));
-
 // a tx the key (seed) signs first and the relayer sends, compiled the way the server compiles it
 async function keySigned(ix, seed, key) {
   const lifetime = (await rpc.getLatestBlockhash().send()).value;
@@ -131,12 +104,7 @@ async function keySigned(ix, seed, key) {
 }
 
 async function refused(label, build, want) {
-  let { err, logs } = await build();
-  for (let i = 0; err === "BlockhashNotFound" && i < 5; i++) {
-    await sleep(1_000);
-    ({ err, logs } = await build());
-  }
-  const hit = !!err && logs.some((l) => l.includes(want));
+  const { hit, err, logs } = await refusal(build, want);
   check(`refused ${label}`, hit);
   log(`refused ${label}: ${hit ? want : `NOT AS EXPECTED: ${JSON.stringify(err, (_, v) => (typeof v === "bigint" ? Number(v) : v))} ${logs.slice(-3).join(" | ")}`}`);
 }

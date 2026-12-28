@@ -28,7 +28,7 @@ export function useHeader() {
     walletError: mounted ? r.error : null,
     onConnect: () => {},
     onPickWallet: (name: string) => r.connect(name),
-    onUseTestWallet: () => r.useTestWallet(),
+    onUseTestWallet: () => r.pickTestWallet(),
     onUnlock: () => void r.unlock(),
     onDisconnect: () => r.disconnect(),
   };

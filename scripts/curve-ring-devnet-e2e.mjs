@@ -16,41 +16,33 @@
 //                                                    Helius's indexer, or fetched by the prover itself w/
 //                                                    CURVE_PROOF_DATA=prover
 import { createHash, randomBytes } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
-import { resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import {
   AccountRole,
-  address,
-  createKeyPairSignerFromBytes,
   generateKeyPairSigner,
   getAddressEncoder,
   getBase64EncodedWireTransaction,
-  getSignatureFromTransaction,
   signBytes,
-  signTransaction,
 } from "@solana/kit";
 import { SHIELDED_POOL_PROGRAM_ID, SOL_MINT, ShieldedKeypair, buildDepositTransaction, createSprClient } from "@heliuslabs/spr";
+import { getProtocolConfigAddress } from "@heliuslabs/spr/addresses";
 import { SignedTeePolicy } from "@heliuslabs/spr/client";
-import { compileUnsignedTransaction } from "@heliuslabs/spr/internal";
 import { getCreateSplInterfaceInstructionAsync } from "@heliuslabs/spr/instructions";
-import { setting } from "./curve-devnet-id.mjs";
+import { InstructionTag } from "@heliuslabs/spr/interface";
+import "./curve-devnet-id.mjs";
 import {
   ATA_PROGRAM, CONFIG, CURVE, KEY_MESSAGE, MAX_RELAY_FEE, OWNER, POOL_TOKENS, RING_CONFIG, RING_DEPOSIT, RING_TRANSACT, RingWallet, SPENDS, SYSTEM, TOKEN, TOTAL_SUPPLY,
-  buyIx, closeCurveIx, closedEvent, createCost, createIx, createdEvent, curveAccounts, curveHistory, disc, exitIx, exitVault, mainPoolSol, marketCap, pda, poolCalls,
+  buyIx, closeCurveIx, closedEvent, createCost, createIx, createdEvent, curveAccounts, curveHistory, disc, exitIx, exitVault, initRingIx, mainPoolSol, marketCap, pda, poolCalls,
   quoteBuy, quoteSell, readConfig, readCurve, readRingDeposit, readRingTransfer, relayCost, ringFetch, sellIx, setRelayerIx, tradeEvent, u64, u8,
 } from "./curve-ring.mjs";
 import { fund } from "./curve-fund.mjs";
 import { olderWallet } from "./curve-older-notes.mjs";
-import { heliusKey, transfer } from "./curve-e2e.mjs";
+import { cut, emptied, noteKey, outOf, secs, sleep, sol, sum } from "./curve-bits.mjs";
+import { deployerSigner, directKit, heliusKey, refusal, siteRelayerSigner, transfer } from "./curve-e2e.mjs";
 
 const { KEY, hide } = heliusKey({ logs: true });
 
 const HOST = "https://devnet.helius-rpc.com";
-const LOADER = address("BPFLoaderUpgradeab1e11111111111111111111111");
-const PROTOCOL_CONFIG = address("EienwBSpsbAetT3RAAMzVA9rB5RHgCF7yTH7FFST6AK5");
-const CREATE_RING_CONFIG = 8;
-const CU = 1_400_000;
+const PROTOCOL_CONFIG = await getProtocolConfigAddress();
 const SOL = 1_000_000_000n;
 const ENTRY = 50_000_000n;
 const BUY = 20_000_000n;
@@ -58,7 +50,6 @@ const BUY = 20_000_000n;
 const PROOF_FEE = 100_000n;
 
 const log = (...a) => console.log(...a.map(hide));
-const sol = (l) => (Number(l) / 1e9).toFixed(9);
 const short = (a) => `${a.slice(0, 4)}…${a.slice(-4)}`;
 const enc = getAddressEncoder();
 
@@ -72,64 +63,9 @@ const client = await createSprClient({
 });
 if (OWN_PROVER) log("prover:", OWN_PROVER, "| note paths from", client.proofDataSource === "client" ? "Helius's indexer, fetched here" : "the prover");
 const rpc = client.solanaRpc;
-const signerOf = async (file) => createKeyPairSignerFromBytes(Uint8Array.from(JSON.parse(readFileSync(file, "utf8"))));
-const deployer = await signerOf(new URL("../../onchain/.keys/devnet-deployer.json", import.meta.url));
-const siteKey = setting("RINGS_CURVE_RELAYER_KEY") && resolve(fileURLToPath(new URL("..", import.meta.url)), setting("RINGS_CURVE_RELAYER_KEY"));
-const siteRelayer = siteKey && existsSync(siteKey) ? await signerOf(siteKey) : undefined;
-
-async function compile(instructions, feePayer) {
-  const lifetime = (await rpc.getLatestBlockhash().send()).value;
-  return compileUnsignedTransaction({ feePayer, lifetime, instructions, setupInstructions: [], computeUnitLimit: CU });
-}
-
-async function send(instructions, signers) {
-  return submit(await signTransaction(signers.map((s) => s.keyPair), await compile(instructions, signers[0].address)));
-}
-
-// a tx the SDK built, signed and sent like the rest
-async function sendBuilt(tx, signers) {
-  return submit(await signTransaction(signers.map((s) => s.keyPair), tx));
-}
-
-async function submit(signed) {
-  const sig = getSignatureFromTransaction(signed);
-  await rpc.sendTransaction(getBase64EncodedWireTransaction(signed), { encoding: "base64", skipPreflight: true }).send();
-  for (let i = 0; i < 120; i++) {
-    const st = (await rpc.getSignatureStatuses([sig]).send()).value[0];
-    if (st?.confirmationStatus === "confirmed" || st?.confirmationStatus === "finalized") {
-      const t = await rpc.getTransaction(sig, { encoding: "json", maxSupportedTransactionVersion: 1, commitment: "confirmed" }).send();
-      if (st.err) {
-        const e = new Error(`${sig} failed: ${JSON.stringify(st.err, (_, v) => (typeof v === "bigint" ? String(v) : v))}`);
-        e.sig = sig;
-        e.logs = t?.meta?.logMessages ?? [];
-        e.payer = BigInt(t?.meta?.postBalances?.[0] ?? 0) - BigInt(t?.meta?.preBalances?.[0] ?? 0);
-        throw e;
-      }
-      await client.confirmTransaction(sig);
-      const keys = t?.transaction?.message?.accountKeys ?? [];
-      return {
-        sig,
-        slot: st.slot,
-        cu: t?.meta?.computeUnitsConsumed,
-        size: signed.messageBytes.length,
-        logs: t?.meta?.logMessages ?? [],
-        keys,
-        signers: Number(t?.transaction?.message?.header?.numRequiredSignatures ?? 0),
-        // the fee payer's balance change, read from the transaction itself
-        payer: BigInt(t?.meta?.postBalances?.[0] ?? 0) - BigInt(t?.meta?.preBalances?.[0] ?? 0),
-      };
-    }
-    await new Promise((r) => setTimeout(r, 500));
-  }
-  throw new Error(`not confirmed: ${sig}`);
-}
-
-// signed and simulated, never sent, so the refusals cost nothing
-async function simulate(instructions, signers) {
-  const signed = await signTransaction(signers.map((s) => s.keyPair), await compile(instructions, signers[0].address));
-  const r = await rpc.simulateTransaction(getBase64EncodedWireTransaction(signed), { encoding: "base64", sigVerify: true, commitment: "confirmed" }).send();
-  return { err: r.value.err, logs: r.value.logs ?? [] };
-}
+const { compile, send, sendBuilt, simulate } = directKit(client);
+const deployer = await deployerSigner();
+const siteRelayer = await siteRelayerSigner();
 
 const balance = async (a) => BigInt((await rpc.getBalance(a, { commitment: "confirmed" }).send()).value);
 const account = async (a) => (await rpc.getAccountInfo(a, { encoding: "base64", commitment: "confirmed" }).send()).value;
@@ -148,7 +84,7 @@ async function check() {
       { address: RING_CONFIG, role: AccountRole.WRITABLE_SIGNER },
       { address: SYSTEM, role: AccountRole.READONLY },
     ],
-    data: Buffer.concat([u8(CREATE_RING_CONFIG), enc.encode(CURVE), enc.encode(deployer.address)]),
+    data: Buffer.concat([u8(InstructionTag.createRingConfig), enc.encode(CURVE), enc.encode(deployer.address)]),
   };
   const tx = await compile([create], deployer.address);
   const r = await rpc.simulateTransaction(getBase64EncodedWireTransaction(tx), { encoding: "base64", sigVerify: false, replaceRecentBlockhash: true }).send();
@@ -183,24 +119,7 @@ let relayed = 0n;
 // ---- the ring, once: the deployer is the upgrade authority and becomes the ring's authority
 let r;
 if (!(await account(RING_CONFIG))) {
-  const programData = await pda([enc.encode(CURVE)], LOADER);
-  r = await send(
-    [{
-      programAddress: CURVE,
-      accounts: [
-        { address: deployer.address, role: AccountRole.WRITABLE_SIGNER },
-        { address: deployer.address, role: AccountRole.READONLY_SIGNER },
-        { address: CURVE, role: AccountRole.READONLY },
-        { address: programData, role: AccountRole.READONLY },
-        { address: PROTOCOL_CONFIG, role: AccountRole.READONLY },
-        { address: RING_CONFIG, role: AccountRole.WRITABLE },
-        { address: SHIELDED_POOL_PROGRAM_ID, role: AccountRole.READONLY },
-        { address: SYSTEM, role: AccountRole.READONLY },
-      ],
-      data: disc("init_ring"),
-    }],
-    [deployer],
-  );
+  r = await send([await initRingIx({ payer: deployer.address, authority: deployer.address })], [deployer]);
   log("ring created:", r.sig);
 }
 const ring = Buffer.from((await account(RING_CONFIG)).data[0], "base64");
@@ -290,8 +209,6 @@ const buyPay = async (w, amount) =>
   w.withdrawal({ asset: SOL_MINT, amount, to: c.solVault, payer: relayer.address, trade: { side: "buy", mint: c.mint, relayFee: await relayCost(client) } });
 const sellPay = async (w, amount) =>
   w.withdrawal({ asset: c.mint, amount, to: c.tokenVault, payer: relayer.address, mint: c.mint, trade: { side: "sell", mint: c.mint, relayFee: await relayCost(client) } });
-// what a trade gave w besides its change: a note of its ring's key, wich the payment names
-const outOf = (w, pay, asset, amount) => ({ key: pay.rest.key, id: w.payKey("out", pay.spends), asset, amount, blinding: w.blinding(w.payKey("out", pay.spends)) });
 
 // ---- anonymous buy: only the relayer signs, nothing in it names alice, and the payment covers the relayer
 pay = await buyPay(A, BUY);
@@ -367,13 +284,7 @@ if (bobLeft > 0n) await send([transfer(bob, deployer.address, bobLeft)], [deploy
 
 // ---- refusals, simulated: each should fail with its error. nb: a miss only logs NOT AS EXPECTED, the run goes on
 async function refused(label, build, want) {
-  let { err, logs } = await build();
-  // a node behind the one that gave the blockhash doesn't know it yet
-  for (let i = 0; err === "BlockhashNotFound" && i < 5; i++) {
-    await new Promise((r) => setTimeout(r, 1_000));
-    ({ err, logs } = await build());
-  }
-  const hit = !!err && logs.some((l) => l.includes(want));
+  const { hit, err, logs } = await refusal(build, want);
   const shown = JSON.stringify(err, (_, v) => (typeof v === "bigint" ? Number(v) : v));
   log(`refused ${label}: ${hit ? want : `NOT AS EXPECTED: ${shown} ${logs.slice(-3).join(" | ")}`}`);
 }
@@ -487,11 +398,6 @@ const sendAll = async (what, pieces) => {
   for (const x of landed) hers.push([what, x]);
   return landed;
 };
-const secs = (t) => ((Date.now() - t) / 1000).toFixed(1);
-const sum = (xs) => xs.reduce((s, x) => s + x, 0n);
-// a sell of everything empties its notes; a smaller piece leaves change and gets cut to 3 significant figures (sellPlan)
-const emptied = (p) => p.pay.rest.amount === 0n;
-const cut = (p) => p.pay.rest.amount > 0n && String(p.tokens).replace(/0+$/, "").length <= 3;
 const inThem = (landed) => landed.some((x) => x.keys.includes(alice.address));
 
 // ---- what a ring may hold from the site's first page: SOL and tokens in notes of older keys
@@ -587,7 +493,6 @@ for (const x of landed) log("  ", x.sig);
 // same notes: the first one sent spends them out from under the other
 A.proofFee = PROOF_FEE;
 const chainNow = async () => Number(await rpc.getBlockTime(await rpc.getSlot({ commitment: "confirmed" }).send()).send());
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const errOf = (r) => {
   const code = JSON.stringify(r.err ?? null, (_, v) => (typeof v === "bigint" ? Number(v) : v)).match(/"Custom":(\d+)/)?.[1];
   return code ? `custom error ${code}` : (r.logs.findLast((l) => /failed|Error/.test(l)) ?? JSON.stringify(r.err));
@@ -652,7 +557,6 @@ const fetched = secs(t0);
 const R = await RingWallet.fromSignature(client, await aliceSignature());
 t0 = Date.now();
 const found = await R.scan(history);
-const noteKey = (u) => [u.key, u.id, u.asset, u.amount, Buffer.from(u.blinding).toString("hex"), u.spent].join(":");
 // what the older wallet spent itself, A never held
 const theirs = O.utxos.filter((u) => u.spent && !A.known(u)).map((u) => ({ ...u, spent: true }));
 const same = JSON.stringify([...A.utxos, ...theirs].map(noteKey).sort()) === JSON.stringify(R.utxos.map(noteKey).sort());

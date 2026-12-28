@@ -34,6 +34,7 @@ import { SignedTeePolicy } from "@heliuslabs/spr/client";
 import { getCreateSplInterfaceInstructionAsync } from "@heliuslabs/spr/instructions";
 import { compileUnsignedTransaction } from "@heliuslabs/spr/internal";
 import { TIMEFRAMES, candles, type Candle } from "@/lib/curve/candles";
+import { rewardsTo } from "@/lib/curve/fees";
 import * as pairs from "@/lib/curve/pairs.mjs";
 import type { Pair, Pool as SwapPool } from "@/lib/curve/pairs.mjs";
 import * as ring from "@/lib/curve/ring.mjs";
@@ -170,7 +171,8 @@ export function ringClient() {
   });
 }
 
-// relayer + rpc + SDK client, set up once. refuses a key the curve's config doesn't name
+// relayer + rpc + SDK client, set up once. refuses a key the curve's config doesn't name. the set-up that goes through
+// also starts the trade feed, the stake and redirect payout bots and the purse watch, whichever call got here first
 export function curveService(): Promise<Service> {
   if (!curveOn()) off();
   slots.__ringsCurve ??= (async () => {
@@ -1278,7 +1280,7 @@ function payOut(s: Service, coin: Payee, stake: Address) {
 // ------------------------------------------------------------------ coins ----
 
 // `boost`: the pool's own buy, its tokens burned. swapSol: a pair coin trade's SOL, what its swap took or gave
-type Trade = { sig: string; time: number; buy: boolean; boost?: true; sol: string; tokens: string; marketCap: string; swapSol?: string };
+export type Trade = { sig: string; time: number; buy: boolean; boost?: true; sol: string; tokens: string; marketCap: string; swapSol?: string };
 // lamports spent of `total` until `ends` (seconds)
 type Boost = { total: string; spent: string; ends: number; over: boolean };
 export type CoinRow = {
@@ -1349,7 +1351,8 @@ function coinsFrom(records: BoardRecord[]) {
         endCap: String(ring.endCap(config ? { ...ring.START, tokens_end: config.tokensEnd, curve_tokens: config.curveTokens } : ring.START, BigInt(start))),
         marketCap: start, dayAgoCap: start, supply: String(ring.TOTAL_SUPPLY), boost: null, progressBps: 0, bonded: false, bondedAt: null, trades: 0, volume24h: "0", lastTrade: null,
         opening: r.opening ? { feeBps: r.opening.feeBps, seconds: r.opening.seconds } : null, feeBps: Number(e.feeBps),
-        rewards: !r.rewards ? null : kind === ring.HOLDERS ? "holders" : kind === ring.FLOOR ? "floor" : kind === ring.LOANS ? "loans" : "creator",
+        // a kind byte rewardsTo doesn't know shows as creator rewards on the board
+        rewards: r.rewards ? (rewardsTo(kind) ?? "creator") : null,
         floor: kind === ring.FLOOR ? { held: "0", paid: "0", handIns: 0 } : null,
         loans: kind === ring.LOANS ? { pot: "0", lent: "0", locked: "0", open: 0, made: 0 } : null,
         pair: pair && config ? { mint: pair.mint, symbol: pair.symbol, decimals: pair.decimals, payoutMin: String(config.payoutMin) } : null,
@@ -1469,3 +1472,5 @@ export async function curveCoin(mint: string, tf: number, since: number) {
   }
   return { coin: { ...row, meta: metaOf(mint) }, trades: feed.slice(-PAGE_TRADES).reverse(), candles: chart, solUsd: await solRate(), now: nowSeconds() };
 }
+// what /api/curve/coins/<mint> answers, w/o the redirect's part
+export type CoinPage = Awaited<ReturnType<typeof curveCoin>>;

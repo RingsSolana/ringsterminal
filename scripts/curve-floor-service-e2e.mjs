@@ -8,10 +8,8 @@
 //   with the test site up on 3101:
 //   node scripts/curve-floor-service-e2e.mjs   [origin, default http://127.0.0.1:3101]   ~0.03 devnet SOL
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
 import {
   AccountRole,
-  createKeyPairSignerFromBytes,
   createKeyPairSignerFromPrivateKeyBytes,
   generateKeyPairSigner,
   signBytes,
@@ -20,25 +18,22 @@ import {
 import { SOL_MINT } from "@heliuslabs/spr";
 import "./curve-devnet-id.mjs";
 import {
-  CURVE, FLOOR, KEY_MESSAGE, LOANS, RingWallet, closeCurveIx, closedEvent, createCost, createIx, curveAccounts, handInIx, loanAddress, loanRent, quoteHandIn,
-  quoteLoan, readCurve, readLoan, relayCost, repaidEvent, rewardsPart, tradingAt,
+  CURVE, FLOOR, KEY_MESSAGE, LOANS, RingWallet, closeCurveIx, closedEvent, createCost, createIx, curveAccounts, feeFor, handInIx, loanAddress, loanRent,
+  quoteHandIn, quoteLoan, readCurve, readLoan, relayCost, repaidEvent, rewardsPart, tradingAt,
 } from "./curve-ring.mjs";
 import { fund } from "./curve-fund.mjs";
-import { historyOf, keyRelayer, onCrash, relayKit, serviceApi, serviceClient, settled, transfer } from "./curve-e2e.mjs";
+import { must, noteKey, short, sleep, sol, sum } from "./curve-bits.mjs";
+import {
+  boardRow, confirmedRelay, deployerSigner, historyOf, keyRelayer, notRefused, onCrash, payerNet, relayKit, serviceApi, serviceClient, settled, transfer,
+} from "./curve-e2e.mjs";
 
 const ORIGIN = process.argv[2] ?? "http://127.0.0.1:3101";
 const ENTRY = 300_000_000n;
 const BUY = 100_000_000n;
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
-const sol = (l) => (Number(l) / 1e9).toFixed(9);
-const short = (a) => `${String(a).slice(0, 4)}…${String(a).slice(-4)}`;
-const sum = (xs) => xs.reduce((s, x) => s + x, 0n);
-const pause = (ms) => new Promise((r) => setTimeout(r, ms));
 let failed = false;
-const must = (ok, what) => {
-  if (!ok) throw new Error(`failed: ${what}`);
-};
-const check = (ok, what) => {
+// label first, like redirect's check(); only a miss gets logged, and it fails the run at the end
+const check = (what, ok) => {
   if (!ok) {
     failed = true;
     log("NOT AS EXPECTED:", what);
@@ -49,37 +44,22 @@ let sweep = async () => {};
 onCrash(() => sweep());
 
 const api = serviceApi(ORIGIN);
-const wire = (ix) => ({ data: Buffer.from(ix.data).toString("base64"), accounts: ix.accounts.map((a) => ({ address: a.address, role: a.role })) });
 let lastSlot = 0;
-const relay = (ix, extra = {}) => api("/api/curve/relay", { ix: wire(ix), ...extra });
 const relayed = [];
 // a relay reply waited for at "confirmed": devnet can answer "processed" from a fork that loses, and the books go by
 // the block that stays
 async function landed(r) {
-  if (r.status !== 200) throw Object.assign(new Error(`relay refused: ${r.status} ${r.error} ${r.code ?? ""}`), { body: r });
+  notRefused(r);
   relayed.push(r.sig);
-  for (let i = 0; i < 150; i++) {
-    const st = (await rpc.getSignatureStatuses([r.sig]).send()).value[0];
-    if (st?.confirmationStatus === "confirmed" || st?.confirmationStatus === "finalized") {
-      if (st.err) throw Object.assign(new Error(`${r.sig} failed once confirmed`), { body: r });
-      let tx = null;
-      for (let j = 0; !tx && j < 30; j++) {
-        if (j) await pause(300);
-        tx = await rpc.getTransaction(r.sig, { encoding: "json", maxSupportedTransactionVersion: 1, commitment: "confirmed" }).send();
-      }
-      if (!tx) throw new Error(`no confirmed transaction for ${r.sig}`);
-      lastSlot = Math.max(lastSlot, Number(st.slot));
-      return { ...r, slot: Number(st.slot), logs: tx.meta.logMessages, tx };
-    }
-    await pause(400);
-  }
-  throw new Error(`not confirmed: ${r.sig}`);
+  const got = await confirmedRelay(rpc, r);
+  lastSlot = Math.max(lastSlot, got.slot);
+  return got;
 }
 const sent = async (ix, extra) => landed(await relay(ix, extra));
-const refused = async (label, r, want) => {
+const refused = (label, r, want) => {
   const hit = r.status >= 400 && (r.error === want || r.code === want);
   log(`refused ${label}:`, hit ? want : `NOT AS EXPECTED: ${r.status} ${r.error} ${r.code ?? ""}`);
-  check(hit, `${label} refused with ${want}`);
+  check(`${label} refused with ${want}`, hit);
   return r;
 };
 
@@ -89,12 +69,12 @@ must(cfg.curve === CURVE, `the service runs on ${cfg.curve}, this script on ${CU
 const relayer = cfg.relayer;
 const client = await serviceClient(ORIGIN);
 const rpc = client.solanaRpc;
-// send/submit from the kit; sent() keeps its own wait for "confirmed"
-const { send, submit } = relayKit(rpc, api);
+// relay, send, submit and clock from the kit
+const { relay, send, submit, clock } = relayKit(rpc, api);
 // signed by its key (seed) first, then like sent()
 const keyRelay = keyRelayer(rpc, relay, relayer);
 const keySent = async (ix, seed) => landed(await keyRelay(ix, seed));
-const deployer = await createKeyPairSignerFromBytes(Uint8Array.from(JSON.parse(readFileSync(new URL("../../onchain/.keys/devnet-deployer.json", import.meta.url), "utf8"))));
+const deployer = await deployerSigner();
 const balance = async (a) => BigInt((await rpc.getBalance(a, { commitment: "confirmed" }).send()).value);
 const start = await balance(deployer.address);
 log("service at", ORIGIN, "| program", short(CURVE), "| relayer", short(relayer), "| proof fee", cfg.proofFee, "| deployer has", sol(start), "SOL");
@@ -110,21 +90,11 @@ async function chain(c) {
       return { s, supply, floor: { held: s.rewards?.held ?? 0n, supply } };
     } catch (e) {
       if (tries >= 60) throw e;
-      await pause(250);
+      await sleep(250);
     }
   }
 }
-const clock = async () => Number(await rpc.getBlockTime(await rpc.getSlot({ commitment: "confirmed" }).send()).send());
-// the coin's board row once ok() says it caught up, else the last one read (~40 s)
-async function rowWhen(mint, ok) {
-  let row;
-  for (let i = 0; i < 40; i++) {
-    if (i) await pause(1_000);
-    row = (await api("/api/curve/coins")).coins?.find((x) => x.mint === mint);
-    if (row && ok(row)) return row;
-  }
-  return row;
-}
+const rowWhen = boardRow(api);
 const served = historyOf(api);
 
 // ---- carol's SOL into her ring, the way the site puts it there
@@ -161,7 +131,7 @@ async function makeCoin(name, symbol, rewards, description) {
   r = await sent(await createIx(c, relayer, pay, { name, symbol, uri: meta.uri, rewards }), { mintSeed: seed.toString("base64") });
   C.settle(pay.spends, pay.rest);
   await C.refreshAssets();
-  return { c, mint, was: 0n };
+  return { c, mint, was: 0n, rewards };
 }
 
 // ---- the floor coin
@@ -170,8 +140,8 @@ const { c, mint } = F;
 let { s } = await chain(c);
 let row = await rowWhen(mint, (x) => x.rewards === "floor");
 log("floor coin made through the relay:", short(mint), "| kind", s.rewards?.kind, "| fee", s.fee_bps, "bps | on the board as", row?.rewards, "| its floor there", JSON.stringify(row?.floor));
-must(s.rewards?.kind === FLOOR && s.fee_bps === 150, "a floor coin on chain");
-check(row?.rewards === "floor" && row?.floor?.held === "0" && row?.floor?.handIns === 0 && row?.feeBps === 150, "the board knows it as a floor coin");
+must(s.rewards?.kind === FLOOR && s.fee_bps === feeFor("floor"), "a floor coin on chain");
+check("the board knows it as a floor coin", row?.rewards === "floor" && row?.floor?.held === "0" && row?.floor?.handIns === 0 && row?.feeBps === feeFor("floor"));
 
 // ---- trades through the relay feed the coin's pot
 async function trade(x, label, pieces, book) {
@@ -183,7 +153,7 @@ async function trade(x, label, pieces, book) {
   ({ s } = await chain(x.c));
   const reward = sum(evs.map((ev) => ev.reward ?? 0n));
   log(`${label}: ${evs.length} piece(s) | fee`, sum(evs.map((ev) => ev.fee)), "| to the pot", reward, "| pot now", sol(s.rewards.held));
-  check(evs.every((ev) => ev.reward === rewardsPart(ev.fee, 150)) && s.rewards.held - x.was === reward, `${label}'s 0.7% in the pot`);
+  check(`${label}'s 0.7% in the pot`, evs.every((ev) => ev.reward === rewardsPart(ev.fee, feeFor(x.rewards))) && s.rewards.held - x.was === reward);
   x.was = s.rewards.held;
 }
 const buy = async (x, label, amount) =>
@@ -196,7 +166,7 @@ await buy(F, "buy again", (BUY * 4n) / 5n);
 await sell(F, "sell of half", C.balance(mint) / 2n);
 row = await rowWhen(mint, (x) => x.floor?.held === String(F.was));
 log("the board's floor:", row?.floor?.held, "| the chain's:", F.was);
-check(row?.floor?.held === String(F.was), "the board adds up the trades' floor");
+check("the board adds up the trades' floor", row?.floor?.held === String(F.was));
 
 let handIns = 0;
 let paidOut = 0n;
@@ -208,7 +178,7 @@ async function handIn(label, amount) {
   const evs = [];
   for (const p of pieces) {
     r = await sent(p.ix);
-    check(!r.tx.transaction.message.accountKeys.includes(carol.address), `${label}: carol's wallet isn't in it`);
+    check(`${label}: carol's wallet isn't in it`, !r.tx.transaction.message.accountKeys.includes(carol.address));
     evs.push(C.handedIn(p, r.logs));
   }
   const after = await chain(c);
@@ -231,8 +201,8 @@ async function handIn(label, amount) {
   const cap = prev && (BigInt(prev.marketCap) * after.floor.supply) / BigInt(prev.supply);
   const off = cap === undefined || !row ? null : BigInt(row.marketCap) - cap;
   log("  the board:", JSON.stringify(row?.floor), "| supply", row?.supply, "| market cap", prev?.marketCap, "->", row?.marketCap, "| off the whole burn's scale by", off);
-  check(row?.floor?.held === String(after.floor.held) && row?.floor?.paid === String(paidOut) && row?.supply === String(after.floor.supply), `${label}: the board's floor and supply`);
-  check(off !== null && off <= 0n && -off <= BigInt(evs.length), `${label}: the board's market cap down by the burn`);
+  check(`${label}: the board's floor and supply`, row?.floor?.held === String(after.floor.held) && row?.floor?.paid === String(paidOut) && row?.supply === String(after.floor.supply));
+  check(`${label}: the board's market cap down by the burn`, off !== null && off <= 0n && -off <= BigInt(evs.length));
 }
 
 // ---- a third of her tokens handed in through the relay
@@ -245,16 +215,16 @@ const { floor } = await chain(c);
 const part = C.balance(mint) / 4n;
 const q = quoteHandIn(floor.held, floor.supply, part);
 let p = await tokenPay(part);
-const slip = await refused("a hand in asking more than the floor pays", await relay(handInIx(c, client.tree, p, { minSolOut: q - cost + 1n, relayer })), "Slippage");
+const slip = refused("a hand in asking more than the floor pays", await relay(handInIx(c, client.tree, p, { minSolOut: q - cost + 1n, relayer })), "Slippage");
 log("  its words:", slip.error);
 p = await tokenPay(1n);
-const dust = await refused("a hand in of dust", await relay(handInIx(c, client.tree, p, { relayer })), "TooSmall");
+const dust = refused("a hand in of dust", await relay(handInIx(c, client.tree, p, { relayer })), "TooSmall");
 log("  its words:", dust.error);
 p = await tokenPay(part, cost - 1n);
-await refused("a hand in whose relay fee is short", await relay(handInIx(c, client.tree, p, { minSolOut: 1n, relayer })), BigInt(cfg.proofFee) ? "ProofFee" : "The relay fee doesn't cover the network fees.");
+refused("a hand in whose relay fee is short", await relay(handInIx(c, client.tree, p, { minSolOut: 1n, relayer })), BigInt(cfg.proofFee) ? "ProofFee" : "The relay fee doesn't cover the network fees.");
 const wrong = handInIx(c, client.tree, await tokenPay(part), { minSolOut: 1n, relayer });
 wrong.accounts[12] = { address: deployer.address, role: AccountRole.WRITABLE_SIGNER };
-await refused("a hand in with someone else as its relayer", await relay(wrong), "The relayer isn't where it signs.");
+refused("a hand in with someone else as its relayer", await relay(wrong), "The relayer isn't where it signs.");
 
 // ---- a buy after the burn, then all she holds handed in, in the pieces the app sends
 await buy(F, "buy after the hand in", BUY / 2n);
@@ -267,8 +237,8 @@ const L = await makeCoin("Loans Relay", "LNSR", "loans", "A loans coin made thro
 ({ s } = await chain(L.c));
 row = await rowWhen(L.mint, (x) => x.rewards === "loans");
 log("loans coin made through the relay:", short(L.mint), "| kind", s.rewards?.kind, "| fee", s.fee_bps, "bps | on the board as", row?.rewards, "| its loans there", JSON.stringify(row?.loans));
-must(s.rewards?.kind === LOANS && s.fee_bps === 150, "a loans coin on chain");
-check(row?.rewards === "loans" && row?.loans?.pot === "0" && row?.loans?.made === 0 && row?.feeBps === 150, "the board knows it as a loans coin");
+must(s.rewards?.kind === LOANS && s.fee_bps === feeFor("loans"), "a loans coin on chain");
+check("the board knows it as a loans coin", row?.rewards === "loans" && row?.loans?.pot === "0" && row?.loans?.made === 0 && row?.feeBps === feeFor("loans"));
 await buy(L, "buy", BUY);
 await sell(L, "sell of all of it", C.balance(L.mint));
 await buy(L, "buy again", BUY);
@@ -301,7 +271,7 @@ async function borrow(label, plan) {
   const quote = quoteLoan(before.s.rewards, before.supply, plan.tokens);
   const p = await settled(() => C.borrowPiece({ c: L.c, plan, relayer, minOut: quote }));
   r = await keySent(p.ix, p.seed);
-  check(!r.tx.transaction.message.accountKeys.includes(carol.address), `${label}: carol's wallet isn't in it`);
+  check(`${label}: carol's wallet isn't in it`, !r.tx.transaction.message.accountKeys.includes(carol.address));
   const ev = C.borrowed(p, r.logs);
   const [after, acct] = await Promise.all([chain(L.c), loanOf(p.key)]);
   const [a, b] = [after.s.rewards, before.s.rewards];
@@ -312,7 +282,7 @@ async function borrow(label, plan) {
   must(ev.pot === a.held && ev.lent === a.paid && ev.locked === a.staked, `${label}'s event`);
   must(acct?.key === p.key && acct.tokens === plan.tokens && acct.owed === quote && acct.lamports === rent, `${label}'s acct`);
   L.was = a.held;
-  check(loansAre(await rowWhen(L.mint, (x) => x.loans?.made === a.claims), a), `${label}: the board's loans`);
+  check(`${label}: the board's loans`, loansAre(await rowWhen(L.mint, (x) => x.loans?.made === a.claims), a));
   return C.loans.get(p.key);
 }
 const repayIxOf = (loan, pay, relayFee = send0 + 5_000n) => C.repayIx(L.c, loan, pay, { relayer, relayFee });
@@ -322,7 +292,7 @@ async function repay(label, loan) {
   const [before, acct] = await Promise.all([chain(L.c), loanOf(loan.key)]);
   const pay = await settled(() => C.repayment(L.c, loan, relayer));
   r = await keySent(await repayIxOf(loan, pay), C.seedOf(loan));
-  check(!r.tx.transaction.message.accountKeys.includes(carol.address), `${label}: carol's wallet isn't in it`);
+  check(`${label}: carol's wallet isn't in it`, !r.tx.transaction.message.accountKeys.includes(carol.address));
   const ev = repaidEvent(r.logs);
   C.repaid(loan, pay, ev, r.sig);
   const after = await chain(L.c);
@@ -332,7 +302,7 @@ async function repay(label, loan) {
   must(ev.amount === loan.owed && ev.tokens === loan.tokens && ev.back === acct.lamports - ev.fee && !(await loanOf(loan.key)), `${label} paid what it owed, the loan's closed`);
   must(a.held === b.held + loan.owed && a.paid === b.paid - loan.owed && a.staked === b.staked - loan.tokens && a.stakes === b.stakes - 1 && a.claims === b.claims, `${label}'s books`);
   L.was = a.held;
-  check(loansAre(await rowWhen(L.mint, (x) => x.loans?.open === a.stakes), a), `${label}: the board's loans`);
+  check(`${label}: the board's loans`, loansAre(await rowWhen(L.mint, (x) => x.loans?.open === a.stakes), a));
 }
 
 // ---- a loan on half her coins
@@ -345,33 +315,33 @@ const now = await chain(L.c);
 const q2 = quoteLoan(now.s.rewards, now.supply, plan.tokens);
 const piece = (o = {}) => settled(() => C.borrowPiece({ c: L.c, plan: { ...plan, ...o.plan }, relayer, minOut: o.minOut ?? q2 }));
 let b = await piece({ minOut: q2 + 1n });
-const slipL = await refused("a borrow asking more than the pot lends", await keyRelay(b.ix, b.seed), "Slippage");
+const slipL = refused("a borrow asking more than the pot lends", await keyRelay(b.ix, b.seed), "Slippage");
 log("  its words:", slipL.error);
 b = await piece({ plan: { tokens: 1n }, minOut: 0n });
-const dustL = await refused("a borrow on dust", await keyRelay(b.ix, b.seed), "TooSmall");
+const dustL = refused("a borrow on dust", await keyRelay(b.ix, b.seed), "TooSmall");
 log("  its words:", dustL.error);
 b = await piece({ plan: { relayFee: plan.relayFee - 1n } });
-await refused("a borrow whose relay fee is short", await keyRelay(b.ix, b.seed), "The relay fee doesn't cover the network fees.");
+refused("a borrow whose relay fee is short", await keyRelay(b.ix, b.seed), "The relay fee doesn't cover the network fees.");
 b = await piece();
-await refused("a borrow its key didn't sign", await relay(b.ix), "Bad signature.");
-await refused("a borrow signed by another key", await keyRelay(b.ix, randomBytes(32)), "The key's signature doesn't match.");
+refused("a borrow its key didn't sign", await relay(b.ix), "Bad signature.");
+refused("a borrow signed by another key", await keyRelay(b.ix, randomBytes(32)), "The key's signature doesn't match.");
 const thief = randomBytes(32);
 const thiefKey = (await createKeyPairSignerFromPrivateKeyBytes(thief)).address;
 const stolen = { ...b.ix, accounts: b.ix.accounts.map((a, i) => (i === 5 ? { ...a, address: thiefKey } : a)) };
-await refused("someone else's key on her loan's address", await keyRelay(stolen, thief), "ConstraintSeeds");
+refused("someone else's key on her loan's address", await keyRelay(stolen, thief), "ConstraintSeeds");
 let pay = await settled(() => C.withdrawal({ asset: SOL_MINT, amount: one.owed - 1n, to: L.c.solVault, payer: relayer, trade: { side: "repay", mint: L.mint, key: one.key } }));
-const under = await refused("a repay of less than the loan", await keyRelay(await repayIxOf(one, pay), C.seedOf(one)), "BadPayment");
+const under = refused("a repay of less than the loan", await keyRelay(await repayIxOf(one, pay), C.seedOf(one)), "BadPayment");
 log("  its words:", under.error);
 pay = await settled(() => C.repayment(L.c, one, relayer));
-await refused("a repay signed by another key", await keyRelay(await repayIxOf(one, pay), randomBytes(32)), "The key's signature doesn't match.");
-await refused("a repay whose relay fee is short", await keyRelay(await repayIxOf(one, pay, send0 + 4_999n), C.seedOf(one)), "The relay fee doesn't cover the network fees.");
+refused("a repay signed by another key", await keyRelay(await repayIxOf(one, pay), randomBytes(32)), "The key's signature doesn't match.");
+refused("a repay whose relay fee is short", await keyRelay(await repayIxOf(one, pay, send0 + 4_999n), C.seedOf(one)), "The relay fee doesn't cover the network fees.");
 
 // ---- the second loan, a buy while both are open (what a coin borrows only goes up), both paid back, her coins sold
 const two = await borrow("loan on the rest", plan);
 const was = await chain(L.c);
 await buy(L, "buy with both loans open", BUY / 2n);
 const lends = (x) => quoteLoan(x.s.rewards, x.supply, x.supply / 100n);
-check(lends(await chain(L.c)) >= lends(was), "what a coin borrows went up with the buy");
+check("what a coin borrows went up with the buy", lends(await chain(L.c)) >= lends(was));
 const kept = C.balance(L.mint);
 await repay("first loan paid back", one);
 await repay("second loan paid back", two);
@@ -383,19 +353,18 @@ await sell(L, "sell of all of it", C.balance(L.mint));
 const loansOn = (w) => [...w.loans.values()].filter((l) => l.mint === L.mint);
 let R;
 for (let i = 0; i < 30; i++) {
-  if (i) await pause(1_000);
+  if (i) await sleep(1_000);
   R = await RingWallet.fromSignature(client, signature);
   await R.scan(await served());
   if (R.trades.filter((t) => t.mint === mint && t.handIn).length >= handIns && loansOn(R).filter((l) => l.ended).length >= 2) break;
 }
-const noteKey = (u) => [u.key, u.id, u.asset, u.amount, Buffer.from(u.blinding).toString("hex"), u.spent].join(":");
 const same = JSON.stringify(C.utxos.map(noteKey).sort()) === JSON.stringify(R.utxos.map(noteKey).sort());
 const mine = R.trades.filter((t) => t.mint === mint);
 log("rebuilt from the served history | same as her own record:", same, "| her trades:", mine.map((t) => (t.handIn ? "hand in" : t.buy ? "buy" : "sell")).join(", "),
   "| her loans:", loansOn(R).map((l) => `${sol(l.owed)} ${l.ended ? "paid back" : "open"}`).join(", "));
-check(same, "the rebuilt record is hers");
-check(mine.filter((t) => t.handIn).length === handIns && mine.filter((t) => t.handIn).every((t) => !t.buy && t.fee === "0"), "her hand ins are in her served trades");
-check(loansOn(R).length === 2 && loansOn(R).every((l) => l.ended && C.loans.get(l.key)?.owed === l.owed), "her loans and their repays are in her served record");
+check("the rebuilt record is hers", same);
+check("her hand ins are in her served trades", mine.filter((t) => t.handIn).length === handIns && mine.filter((t) => t.handIn).every((t) => !t.buy && t.fee === "0"));
+check("her loans and their repays are in her served record", loansOn(R).length === 2 && loansOn(R).every((l) => l.ended && C.loans.get(l.key)?.owed === l.owed));
 
 // ---- her SOL out, the relayer's books, both coins closed
 const out = await C.exitInPieces({ to: carol.address, amount: C.balance(SOL_MINT), relayer });
@@ -403,11 +372,7 @@ for (const x of out) {
   await sent(x.ix);
   C.exited(x);
 }
-let net = 0n;
-for (const sig of relayed) {
-  const t = await rpc.getTransaction(sig, { encoding: "json", maxSupportedTransactionVersion: 1, commitment: "confirmed" }).send();
-  net += BigInt(t.meta.postBalances[0]) - BigInt(t.meta.preBalances[0]);
-}
+const net = await payerNet(rpc, relayed);
 await sweepPublic();
 const closed = [];
 for (const x of [F, L]) {
@@ -416,12 +381,12 @@ for (const x of [F, L]) {
 }
 let onBoard = true;
 for (let i = 0; i < 30 && onBoard; i++) {
-  if (i) await pause(1_000);
+  if (i) await sleep(1_000);
   onBoard = (await api("/api/curve/coins")).coins.some((x) => x.mint === F.mint || x.mint === L.mint);
 }
 const end = await balance(deployer.address);
 log("closed both coins: their accounts paid", sol(sum(closed.map((e) => e?.sol ?? 0n))), "SOL | on the board:", onBoard);
 log("relayed", relayed.length, "transactions; the relayer's balance change across them:", net, "| devnet SOL spent:", sol(start - end), "| deployer has", sol(end));
-check(closed.every(Boolean) && !onBoard, "the closed coins are off the board");
-check(net >= 0n, "the relayer never paid for anyone");
+check("the closed coins are off the board", closed.every(Boolean) && !onBoard);
+check("the relayer never paid for anyone", net >= 0n);
 process.exit(failed ? 1 : 0);

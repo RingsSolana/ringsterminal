@@ -14,10 +14,13 @@ export type Candle = { time: number; open: number; high: number; low: number; cl
 export function candles(trades: readonly Trade[], tf: number, start: string, most = Infinity, decimals = 9): Candle[] {
   const whole = (v: string) => Number(v) / 10 ** decimals;
   const bucket = (t: Trade) => Math.floor(t.time / tf) * tf;
+  // back from the newest trade, counting buckets: from ends on the first trade of the newest `most` of them
   let from = trades.length;
   for (let n = 0, at = NaN; from > 0; from--) {
     const b = bucket(trades[from - 1]);
-    if (b !== at && n++ === most) break;
+    if (b === at) continue;
+    if (n === most) break;
+    n++;
     at = b;
   }
   const out: Candle[] = [];

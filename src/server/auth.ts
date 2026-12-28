@@ -3,7 +3,7 @@
 import { ed25519 } from "@noble/curves/ed25519";
 import { fromB64, fromBase58, utf8 } from "@/core/codec";
 import { parseLoginMessage, parseResumeMessage } from "@/core/keys";
-import { ApiError } from "./http";
+import { ApiError, cookieOf } from "./http";
 import { one, query } from "./db";
 import { isSanctioned } from "./screening";
 
@@ -91,13 +91,8 @@ export async function resume(input: { message: string; signature: string }, host
   return newSession(f.wallet);
 }
 
-function sessionToken(req: Request) {
-  const cookie = req.headers.get("cookie") ?? "";
-  return cookie.split(/;\s*/).find((c) => c.startsWith(`${SESSION_COOKIE}=`))?.slice(SESSION_COOKIE.length + 1);
-}
-
 export async function sessionWallet(req: Request): Promise<string | null> {
-  const token = sessionToken(req);
+  const token = cookieOf(req, SESSION_COOKIE);
   if (!token) return null;
   const row = await one<{ wallet: string }>("select wallet from sessions where token = $1 and expires_at > now()", [token]);
   return row?.wallet ?? null;
@@ -110,7 +105,7 @@ export async function requireWallet(req: Request): Promise<string> {
 }
 
 export async function signOut(req: Request) {
-  const token = sessionToken(req);
+  const token = cookieOf(req, SESSION_COOKIE);
   if (token) await query("delete from sessions where token = $1", [token]);
   return `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0`;
 }

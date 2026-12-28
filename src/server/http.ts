@@ -200,5 +200,12 @@ export const base64Bytes = (v: unknown, max: number, what: string) => {
   return b;
 };
 
+// the value of cookie `name` as the request sent it, undefined w/o one
+export const cookieOf = (req: Request, name: string) =>
+  (req.headers.get("cookie") ?? "")
+    .split(/;\s*/)
+    .find((c) => c.startsWith(`${name}=`))
+    ?.slice(name.length + 1);
+
 export const id = (prefix: string) =>
   `${prefix}-${Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => b.toString(36).padStart(2, "0")).join("").slice(0, 8).toUpperCase()}`;

@@ -22,7 +22,7 @@ interface RingsState {
   walletName: string | null;
   options: { name: string; icon: string; installed: boolean; url: string }[];
   connect(name: string): void;
-  useTestWallet(): void;
+  pickTestWallet(): void;
   unlock(): Promise<void>;
   disconnect(): void;
 }
@@ -222,7 +222,7 @@ function RingsInner({ children }: { children: ReactNode }) {
       if (w.wallet?.adapter.name === name && !w.connected) return void w.connect().catch((e) => setError(e.message));
       w.select(name as WalletName);
     },
-    useTestWallet: () => setTest(testWallet()),
+    pickTestWallet: () => setTest(testWallet()),
     unlock,
     disconnect: () => {
       sessionStorage.removeItem("rings:test-wallet");

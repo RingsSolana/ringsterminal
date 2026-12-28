@@ -25,7 +25,7 @@ import {
 } from "lightweight-charts";
 import { BoostMark } from "./BoostMark";
 
-type Candle = { t: number; o: number; h: number; l: number; c: number; v: number };
+type Bar = { t: number; o: number; h: number; l: number; c: number; v: number };
 // with `text` the mark is an arrow with that label instead of the B / S / D circle
 type Mark = { t: number; side: string; who: string; sol: number; text?: string };
 // dashed level in the candles' unit (tv applies). tag = what the edge label says when it's out of view, else the title
@@ -39,7 +39,7 @@ export type ChartLine = { price: number; title: string; color: string; tag?: str
 // room: free candle widths after the newest one, 12 keeps the line titles off the candles
 // boosts (ms): when the boost bought, a rocket over each
 export type ChartProps = {
-  candles: Candle[]; sec: number; unit: string; tv: (v: number) => number; marks: Mark[]; height: number; first?: boolean; onReachStart?: () => void;
+  candles: Bar[]; sec: number; unit: string; tv: (v: number) => number; marks: Mark[]; height: number; first?: boolean; onReachStart?: () => void;
   onHover?: (t: number | null) => void; keepView?: boolean; lines?: ChartLine[]; prefix?: string; room?: number; boosts?: number[];
 };
 
@@ -77,7 +77,7 @@ export default function TerminalChart({ candles, sec, unit, tv, marks, height, f
   const shown = useRef<{ key: string; first: number; last: number }>({ key: "", first: 0, last: 0 });
   // level prices, kept inside the auto-fit range
   const levelPx = useRef<number[]>([]);
-  const drawn = useRef<Candle[]>([]);
+  const drawn = useRef<Bar[]>([]);
   const [menu, setMenu] = useState<{ x: number; y: number; value: number | null } | null>(null);
   const [hideMarks, setHideMarks] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -165,8 +165,8 @@ export default function TerminalChart({ candles, sec, unit, tv, marks, height, f
     const p = price.current, v = vol.current, c = chart.current;
     if (!p || !v || !c) return;
     const key = `${sec}:${unit}:${tv(1)}`;
-    const row = (k: Candle) => ({ time: Math.floor(k.t / 1000) as UTCTimestamp, open: tv(k.o), high: tv(k.h), low: tv(k.l), close: tv(k.c) });
-    const bar = (k: Candle) => ({ time: Math.floor(k.t / 1000) as UTCTimestamp, value: k.v, color: k.c >= k.o ? "rgba(79,214,156,0.35)" : "rgba(255,122,107,0.35)" });
+    const row = (k: Bar) => ({ time: Math.floor(k.t / 1000) as UTCTimestamp, open: tv(k.o), high: tv(k.h), low: tv(k.l), close: tv(k.c) });
+    const bar = (k: Bar) => ({ time: Math.floor(k.t / 1000) as UTCTimestamp, value: k.v, color: k.c >= k.o ? "rgba(79,214,156,0.35)" : "rgba(255,122,107,0.35)" });
     const first = candles.length ? candles[0].t : 0, last = candles.length ? candles[candles.length - 1].t : 0;
     const all = () => {
       p.setData(candles.map(row));
