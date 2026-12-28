@@ -31,8 +31,9 @@ alter role current_user set search_path = curve_devnet;
 `npm run db:dev` starts a throwaway one (PGlite) on 5446. Its single session doesn't read the role's setting, so run
 `set search_path = curve_devnet` after every start.
 
-Copy `.env.example` to `.env.local` and fill it in. `RINGS_CURVE_RELAYER_KEY` has to be the relayer your program's
-config names, so trading needs your own deployment of the program. Then
+Copy `.env.example` to `.env.local` and fill it in. `RINGS_CURVE_RELAYER_KEY` has to be the relayer the program's
+config names or a partner relayer it lists (`set_relayers`), so trading needs your own deployment of the program or a
+key its upgrade authority has listed. A partner's server leaves staker payouts and refills to the main relayer. Then
 
 ```sh
 npm install

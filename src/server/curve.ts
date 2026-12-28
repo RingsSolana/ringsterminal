@@ -2,8 +2,9 @@
 // and loans (plus what stake/creator/loan keys sign), pays staker rewards each round, keeps the history cache
 // (curveHistory.ts) that the board, trade feeds and record scans read. coin metadata (saved, served, read for the
 // board) is curveMeta.ts
-// relayer key = RINGS_CURVE_RELAYER_KEY (keypair file), has to be the one the curve's config names. mainnet needs its
-// own key there, never the upgrade authority
+// relayer key = RINGS_CURVE_RELAYER_KEY (keypair file), has to be the one the curve's config names, or a partner it
+// lists (set_relayers). a partner relays everything but refills and runs no payout bot, the program takes those from the
+// main relayer only. mainnet needs its own key there, never the upgrade authority
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
@@ -139,6 +140,7 @@ type Service = {
   rpc: ReturnType<typeof createSolanaRpc>;
   client: Awaited<ReturnType<typeof createSprClient>>;
   relayer: KeyPairSigner;
+  role: ring.RelayerRole;
   rent0: bigint;
 };
 
@@ -172,8 +174,9 @@ export function ringClient() {
   });
 }
 
-// relayer + rpc + SDK client, set up once. refuses a key the curve's config doesn't name. the set-up that goes through
-// also starts the trade feed, the stake and redirect payout bots and the purse watch, whichever call got here first
+// relayer + rpc + SDK client, set up once. refuses a key the curve's config neither names nor lists. the set-up that
+// goes through also starts the trade feed, the redirect payout bot, the purse watch and, on the main relayer, the stake
+// payout bot, whichever call got here first
 export function curveService(): Promise<Service> {
   if (!curveOn()) off();
   slots.__ringsCurve ??= (async () => {
@@ -184,9 +187,8 @@ export function curveService(): Promise<Service> {
     const rpc = createSolanaRpc(e.rpcUrl);
     const client = await ringClient();
     const config = (await rpc.getAccountInfo(ring.CONFIG, { encoding: "base64", commitment: "confirmed" }).send()).value;
-    if (!config || ring.readConfig(Buffer.from(config.data[0], "base64")) !== relayer.address) {
-      throw new Error("the curve's config doesn't name RINGS_CURVE_RELAYER_KEY as its relayer");
-    }
+    const role = config && ring.relayerRole(Buffer.from(config.data[0], "base64"), relayer.address);
+    if (!role) throw new Error("the curve's config doesn't name RINGS_CURVE_RELAYER_KEY as its relayer or list it as a partner");
     const rent0 = BigInt(await rpc.getMinimumBalanceForRentExemption(0n).send());
     await readPairs(rpc);
     // fees paid in a pair coin land in the relayer's acct of it
@@ -198,14 +200,14 @@ export function curveService(): Promise<Service> {
     }
     // up before the first trade waits on it
     feed();
-    payoutBot();
+    if (role === "main") payoutBot();
     void import("@/server/curveRedirect").then(
       (r) => r.redirectBot(),
       (e) => console.error("curve: redirect payouts:", (e as Error).message),
     );
     const left = async () => BigInt((await rpc.getBalance(relayer.address, { commitment: "confirmed" }).send(timeout(10_000))).value);
     watchPurse(left, relayer.address, e.network === "devnet" ? "devnet SOL" : "SOL");
-    return { rpc, client, relayer, rent0 };
+    return { rpc, client, relayer, role, rent0 };
   })().catch((err) => {
     slots.__ringsCurve = undefined;
     throw err;
@@ -713,6 +715,7 @@ async function keyRelay(s: Service, kind: Kind, accounts: Accounts, data: Buffer
   }
   const stake = accounts[kind === "refill" ? 0 : 4].address;
   if (kind === "refill") {
+    if (s.role !== "main") throw new ApiError(400, "Payout records can only be refilled through the main relayer.");
     if (data.length !== 48) throw new ApiError(400, "Bad instruction.");
     if (data.readBigUInt64LE(40) < KEY_SEND_FEE) throw short();
     const from = body.from;

@@ -1416,6 +1416,10 @@ export function readRelayers(d) {
   return Array.from({ length: n }, (_, i) => dec.decode(d.subarray(45 + 32 * i, 77 + 32 * i)));
 }
 
+// what a key is to this config: "main" the relayer it names, "partner" one set_relayers lists next to it, null neither
+// (lib.rs Config::trusts). payouts and refills only go through the main one
+export const relayerRole = (d, key) => (readConfig(d) === key ? "main" : readRelayers(d).includes(key) ? "partner" : null);
+
 // pair coins: curves that run in another coin (USDC) and still trade in SOL, swapped through the program the pair's
 // settings name. the upgrade authority sets those at ["pair", pair mint]
 export const pairAddress = (mint) => pda([Buffer.from("pair"), enc.encode(mint)]);
